@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Generate Icons</title>
+  <style>
+    body { font-family: sans-serif; padding: 20px; background: #1a1a2e; color: white; }
+    button { padding: 10px 20px; margin: 8px; background: #00b4d8; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; }
+    canvas { display: block; margin: 10px; border: 1px solid #333; }
+    .instructions { background: #21262d; padding: 16px; border-radius: 8px; margin: 16px 0; }
+    code { background: #0d1117; padding: 2px 6px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h2>Icon Generator for Maps Leads Extractor</h2>
+  <div class="instructions">
+    <p><strong>Instructions:</strong> Click each button to download the icon, then save them to the <code>icons/</code> folder.</p>
+    <p>Required files: <code>icon16.png</code>, <code>icon48.png</code>, <code>icon128.png</code></p>
+  </div>
+  <div id="canvases"></div>
+  <button onclick="generateAll()">Generate & Download All Icons</button>
+
+  <script>
+    function drawIcon(size) {
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+
+      // Background gradient
+      const grad = ctx.createLinearGradient(0, 0, size, size);
+      grad.addColorStop(0, '#00b4d8');
+      grad.addColorStop(1, '#0077b6');
+
+      // Rounded rect background
+      const r = size * 0.2;
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(size - r, 0);
+      ctx.quadraticCurveTo(size, 0, size, r);
+      ctx.lineTo(size, size - r);
+      ctx.quadraticCurveTo(size, size, size - r, size);
+      ctx.lineTo(r, size);
+      ctx.quadraticCurveTo(0, size, 0, size - r);
+      ctx.lineTo(0, r);
+      ctx.quadraticCurveTo(0, 0, r, 0);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Map pin icon
+      ctx.fillStyle = 'white';
+      const cx = size / 2;
+      const cy = size * 0.42;
+      const pinR = size * 0.22;
+
+      // Pin body (teardrop)
+      ctx.beginPath();
+      ctx.arc(cx, cy, pinR, Math.PI, 0);
+      ctx.lineTo(cx + pinR * 0.7, cy + pinR * 0.9);
+      ctx.quadraticCurveTo(cx, cy + pinR * 2.0, cx - pinR * 0.7, cy + pinR * 0.9);
+      ctx.closePath();
+      ctx.fill();
+
+      // Inner circle (hole)
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, pinR * 0.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      return canvas;
+    }
+
+    function generateAll() {
+      [16, 48, 128].forEach(size => {
+        const canvas = drawIcon(size);
+        document.getElementById('canvases').appendChild(canvas);
+        const link = document.createElement('a');
+        link.download = `icon${size}.png`;
+        link.href = canvas.toDataURL('image/png');
+        link.click();
+      });
+    }
+
+    // Show preview
+    window.onload = () => {
+      [16, 48, 128].forEach(size => {
+        const canvas = drawIcon(size);
+        const label = document.createElement('p');
+        label.textContent = `${size}x${size}`;
+        label.style.color = '#8b949e';
+        document.getElementById('canvases').appendChild(label);
+        document.getElementById('canvases').appendChild(canvas);
+      });
+    };
+  </script>
+</body>
+</html>

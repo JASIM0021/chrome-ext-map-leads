@@ -1,0 +1,68 @@
+{
+  "manifest_version": 3,
+  "name": "Maps Leads Extractor - Bing & Google Maps Scraper",
+  "version": "2.0.0",
+  "description": "Automatically explore Bing Maps & Google Maps, extract business leads with live progress, and export to CSV/Excel.",
+  "permissions": [
+    "tabs",
+    "storage",
+    "scripting",
+    "activeTab",
+    "clipboardWrite",
+    "alarms",
+    "windows"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["progress.html"],
+      "matches": ["<all_urls>"]
+    }
+  ],
+  "host_permissions": [
+    "https://www.bing.com/*",
+    "https://*.bing.com/*",
+    "https://www.google.com/maps/*",
+    "https://maps.google.com/*",
+    "https://*.google.com/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16":  "icons/icon16.png",
+      "48":  "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.bing.com/maps*",
+        "https://www.bing.com/maps/*",
+        "https://www.bing.com/maps/search*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.google.com/maps*",
+        "https://www.google.com/maps/*",
+        "https://maps.google.com/*"
+      ],
+      "js": ["content-gmaps.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "icons": {
+    "16":  "icons/icon16.png",
+    "48":  "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

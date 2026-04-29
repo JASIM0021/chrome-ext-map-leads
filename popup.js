@@ -1,0 +1,949 @@
+// =============================================
+// Popup — Live UI Controller (Dual Platform)
+// =============================================
+
+let allLeads      = [];
+let filteredLeads = [];
+let isRunning     = false;
+let sortCol       = null;
+let sortAsc       = true;
+let rowCount      = 0;
+let selectedPlatform = 'bing'; // 'bing' or 'gmaps'
+
+// ─── Tiny helper: safe getElementById ─────────────────────────────────────────
+function el(id) { return document.getElementById(id); }
+
+// ─── Open/focus the background progress window ────────────────────────────────
+function openProgressWindow() {
+  chrome.runtime.sendMessage({ action: 'openProgressWindow' });
+}
+
+function setupProgressWindow() {
+  el('btnViewProgressEnrich')?.addEventListener('click', openProgressWindow);
+  el('btnViewProgress')?.addEventListener('click', openProgressWindow);
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', async () => {
+  // Load saved platform preference
+  const saved = await chrome.storage.local.get(['selectedPlatform']);
+  if (saved.selectedPlatform) {
+    selectedPlatform = saved.selectedPlatform;
+  }
+
+  await loadLeads();
+  setupPlatformSelector();
+  setupTabs();
+  setupSearch();
+  setupResults();
+  setupEnrich();
+  setupExport();
+  setupKeywords();
+  setupCampaign();
+  setupProgressWindow();
+  renderTableFull();
+  refreshStats();
+  checkForMapsTabs();
+
+  // Live storage listener
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.leads) {
+      const prev = allLeads.length;
+      allLeads      = changes.leads.newValue || [];
+      filteredLeads = applyFilter(allLeads, getFilterQuery());
+      const newOnes = allLeads.slice(prev);
+      if (newOnes.length > 0) { appendRows(newOnes); refreshStats(); }
+      else { renderTableFull(); refreshStats(); } // re-render on enrich updates
+    }
+    if (changes.scrapeStatus) {
+      handleStatusUpdate(changes.scrapeStatus.newValue || {});
+    }
+    if (changes.enrichStatus) {
+      handleEnrichUpdate(changes.enrichStatus.newValue || {});
+    }
+    if (changes.campStatus) {
+      handleCampUpdate(changes.campStatus.newValue || {});
+    }
+  });
+});
+
+// ─── Platform Selector ────────────────────────────────────────────────────────
+function setupPlatformSelector() {
+  const bingBtn  = el('btnBing');
+  const gmapsBtn = el('btnGmaps');
+
+  // Set initial state
+  updatePlatformUI();
+
+  bingBtn?.addEventListener('click', () => {
+    selectedPlatform = 'bing';
+    chrome.storage.local.set({ selectedPlatform: 'bing' });
+    updatePlatformUI();
+    checkForMapsTabs();
+  });
+
+  gmapsBtn?.addEventListener('click', () => {
+    selectedPlatform = 'gmaps';
+    chrome.storage.local.set({ selectedPlatform: 'gmaps' });
+    updatePlatformUI();
+    checkForMapsTabs();
+  });
+}
+
+function updatePlatformUI() {
+  const bingBtn  = el('btnBing');
+  const gmapsBtn = el('btnGmaps');
+  const label    = el('platformLabel');
+  const hint     = el('keywordsHint');
+  const livePulse = el('livePulse');
+  const loaderSpinner = el('loaderSpinner');
+
+  // Toggle active class
+  if (bingBtn)  bingBtn.classList.toggle('active', selectedPlatform === 'bing');
+  if (gmapsBtn) gmapsBtn.classList.toggle('active', selectedPlatform === 'gmaps');
+
+  // Update subtitle
+  if (label) {
+    label.textContent = selectedPlatform === 'gmaps' ? 'Google Maps Scraper' : 'Bing Maps Scraper';
+    label.className = selectedPlatform === 'gmaps' ? 'app-sub gmaps-accent' : 'app-sub';
+  }
+
+  // Update keyword hint
+  if (hint) {
+    hint.textContent = selectedPlatform === 'gmaps'
+      ? 'One per line — auto opens Google Maps'
+      : 'One per line — auto opens Bing Maps';
+  }
+
+  // Update live bar accent
+  if (livePulse) livePulse.className = selectedPlatform === 'gmaps' ? 'live-pulse gmaps' : 'live-pulse';
+  if (loaderSpinner) loaderSpinner.className = selectedPlatform === 'gmaps' ? 'loader-spinner gmaps' : 'loader-spinner';
+}
+
+// ─── Detect existing Maps tabs ────────────────────────────────────────────────
+async function checkForMapsTabs() {
+  try {
+    // Detect both platforms
+    const bingTabs  = await chrome.tabs.query({ url: '*://www.bing.com/maps*' });
+    const gmapsTabs = await chrome.tabs.query({ url: '*://www.google.com/maps*' });
+
+    // Show indicators
+    const bingInd  = el('bingIndicator');
+    const gmapsInd = el('gmapsIndicator');
+    if (bingInd)  bingInd.style.display  = bingTabs.length > 0  ? 'inline' : 'none';
+    if (gmapsInd) gmapsInd.style.display = gmapsTabs.length > 0 ? 'inline' : 'none';
+
+    // Show monitor card/banner for the selected platform
+    const relevantTabs = selectedPlatform === 'gmaps' ? gmapsTabs : bingTabs;
+    const platformName = selectedPlatform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
+
+    if (relevantTabs.length === 0) {
+      const banner  = el('monitorBanner');
+      const card    = el('monitorCard');
+      const divider = el('dividerOr');
+      if (banner)  banner.style.display  = 'none';
+      if (card)    card.style.display    = 'none';
+      if (divider) divider.style.display = 'none';
+      return;
+    }
+
+    const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const urlPattern = selectedPlatform === 'gmaps' ? 'google.com/maps' : 'bing.com/maps';
+    const isActive   = activeTabs.length > 0 &&
+                       activeTabs[0].url &&
+                       activeTabs[0].url.includes(urlPattern);
+
+    const banner  = el('monitorBanner');
+    const card    = el('monitorCard');
+    const divider = el('dividerOr');
+    const msg     = el('bannerMsg');
+    const cardTitle = el('monitorCardTitle');
+    const cardDesc  = el('monitorCardDesc');
+
+    if (msg) msg.textContent = isActive
+      ? `${platformName} is open in this tab — monitor it directly!`
+      : `${platformName} is open in ${relevantTabs.length > 1 ? relevantTabs.length + ' tabs' : 'a background tab'}.`;
+
+    if (cardTitle) cardTitle.textContent = `Monitor Active ${platformName} Tab`;
+    if (cardDesc)  cardDesc.textContent  = `Scrape as you browse — drag the map to load more results automatically.`;
+
+    if (banner)  banner.style.display  = 'flex';
+    if (card)    card.style.display    = 'flex';
+    if (divider) divider.style.display = 'flex';
+
+    // Update monitor card accent
+    if (card) {
+      card.className = selectedPlatform === 'gmaps' ? 'monitor-card gmaps' : 'monitor-card';
+    }
+    if (banner) {
+      banner.className = selectedPlatform === 'gmaps' ? 'monitor-banner gmaps' : 'monitor-banner';
+    }
+  } catch (e) { /* tab permission not yet granted */ }
+}
+
+// ─── Storage ──────────────────────────────────────────────────────────────────
+async function loadLeads() {
+  const data = await chrome.storage.local.get(['leads']);
+  allLeads = data.leads || [];
+  filteredLeads = [...allLeads];
+}
+async function saveLeads() { await chrome.storage.local.set({ leads: allLeads }); }
+
+// ─── Status updates ───────────────────────────────────────────────────────────
+function handleStatusUpdate(s) {
+  const { type, message, kCollected, kTotal, totalLeads } = s;
+  if (type === 'running' || type === 'loading') {
+    showLiveBar(true);
+    setLiveBar(message || '', kCollected || 0, kTotal || 0, totalLeads || allLeads.length);
+    setRunningUI(true);
+  } else {
+    showLiveBar(false);
+    showStaticStatus(type, message);
+    if (['done', 'stopped', 'idle', 'error'].includes(type)) {
+      isRunning = false;
+      setRunningUI(false);
+    }
+  }
+}
+
+// ─── Live bar ─────────────────────────────────────────────────────────────────
+function showLiveBar(show) {
+  const lb  = el('liveBar');
+  const sb  = el('statusBar');
+  if (lb) lb.style.display = show ? 'block' : 'none';
+  if (sb) sb.style.display = show ? 'none'  : 'flex';
+}
+
+function showStaticStatus(type, message) {
+  const bar  = el('statusBar');
+  const dot  = el('statusDot');
+  const text = el('statusText');
+  if (bar)  bar.style.display = 'flex';
+  if (dot)  dot.className     = `status-dot ${type || 'idle'}`;
+  if (text) text.textContent  = message || '';
+}
+
+function setLiveBar(msg, collected, total, totalAll) {
+  const kw = msg.match(/^"(.+?)"/) || msg.match(/Searching "(.+?)"/);
+  const kwEl = el('liveKeyword');
+  if (kwEl) kwEl.textContent = kw ? `Searching: "${kw[1]}"` : (msg || 'Scanning...');
+  animateCount(el('liveCollected'), collected);
+  const totEl = el('liveTotal');     if (totEl) totEl.textContent     = total   || '?';
+  const allEl = el('liveTotalAll');  if (allEl) allEl.textContent     = `${totalAll || allLeads.length} total`;
+  const pct   = total > 0 ? Math.min(99, Math.round((collected / total) * 100)) : 0;
+  const pb    = el('liveProgressBar'); if (pb) pb.style.width         = `${pct}%`;
+}
+
+function animateCount(domEl, to) {
+  if (!domEl || domEl.textContent === String(to)) return;
+  domEl.classList.remove('bump'); void domEl.offsetWidth;
+  domEl.classList.add('bump');
+  domEl.textContent = to;
+}
+
+// ─── Tabs ─────────────────────────────────────────────────────────────────────
+function setupTabs() {
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      const pane = el(`tab-${btn.dataset.tab}`);
+      if (pane) pane.classList.add('active');
+      if (btn.dataset.tab === 'export') updateExportStats();
+    });
+  });
+}
+
+// ─── Search ───────────────────────────────────────────────────────────────────
+function setupSearch() {
+  el('btnStart')      ?.addEventListener('click', startKeywordExtraction);
+  el('btnMonitorCard')?.addEventListener('click', startMonitorMode);   // card button
+  el('btnStop')       ?.addEventListener('click', stopExtraction);
+  el('btnClear')      ?.addEventListener('click', clearAllData);
+}
+
+function startKeywordExtraction() {
+  const raw = el('keywordsInput')?.value.trim() || '';
+  if (!raw) { showStaticStatus('error', 'Enter at least one keyword.'); return; }
+  beginScrape(raw.split('\n').map(k => k.trim()).filter(Boolean));
+}
+
+function startMonitorMode() {
+  // Empty keywords array = use/find existing Maps tab, don't navigate
+  beginScrape([]);
+}
+
+function beginScrape(keywords) {
+  const limit   = 0; // Always unlimited — user manually stops
+  const delay   = parseInt(el('searchDelay')?.value)  || 2000;
+  const options = getExtractOptions();
+  isRunning = true;
+  setRunningUI(true);
+  showLiveBar(true);
+  const platformName = selectedPlatform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
+  setLiveBar(keywords.length === 0
+    ? `Monitoring ${platformName} — drag the map to extract more...`
+    : 'Starting...', 0, 0, allLeads.length);
+  chrome.runtime.sendMessage({
+    action: 'scrape',
+    keywords,
+    limit,
+    delay,
+    options,
+    platform: selectedPlatform
+  });
+}
+
+function stopExtraction() {
+  isRunning = false;
+  setRunningUI(false);
+  chrome.runtime.sendMessage({ action: 'stop' });
+  showLiveBar(false);
+  showStaticStatus('idle', 'Stopped.');
+}
+
+function clearAllData() {
+  if (!confirm('Clear all extracted leads? This cannot be undone.')) return;
+  allLeads = []; filteredLeads = []; rowCount = 0;
+  saveLeads(); renderTableFull(); refreshStats();
+  showStaticStatus('idle', 'Data cleared.');
+}
+
+function getExtractOptions() {
+  const g = id => el(id)?.checked !== false;
+  return {
+    address:  g('exAddress'),
+    phone:    g('exPhone'),
+    website:  g('exWebsite'),
+    rating:   g('exRating'),
+    category: g('exCategory'),
+    email:    g('exEmail'),
+    hours:    g('exHours'),
+  };
+}
+
+function setRunningUI(running) {
+  const start   = el('btnStart');
+  const stop    = el('btnStop');
+  const monCard = el('btnMonitorCard');
+  const platSel = el('platformSelector');
+  if (start)   start.style.display   = running ? 'none' : 'flex';
+  if (stop)    stop.style.display    = running ? 'flex' : 'none';
+  if (monCard) monCard.style.display = running ? 'none' : 'flex';
+  // Disable platform switching while running
+  if (platSel) platSel.style.pointerEvents = running ? 'none' : 'auto';
+  if (platSel) platSel.style.opacity       = running ? '0.5'  : '1';
+}
+
+// ─── Results ──────────────────────────────────────────────────────────────────
+function setupResults() {
+  el('filterInput')?.addEventListener('input', e => {
+    filteredLeads = applyFilter(allLeads, e.target.value.trim().toLowerCase());
+    renderTableFull();
+  });
+  el('checkAll')?.addEventListener('change', e => {
+    document.querySelectorAll('.row-ck').forEach(cb => cb.checked = e.target.checked);
+  });
+  el('btnSelAll')?.addEventListener('click', () => {
+    document.querySelectorAll('.row-ck').forEach(cb => cb.checked = true);
+    const ca = el('checkAll'); if (ca) ca.checked = true;
+  });
+  el('btnDelSel')?.addEventListener('click', () => {
+    const ids = new Set([...document.querySelectorAll('.row-ck:checked')].map(cb => cb.dataset.id));
+    if (!ids.size) return;
+    allLeads      = allLeads.filter(l => !ids.has(String(l.id)));
+    filteredLeads = applyFilter(allLeads, getFilterQuery());
+    saveLeads(); renderTableFull(); refreshStats();
+  });
+  document.querySelectorAll('.sortable').forEach(th => {
+    th.addEventListener('click', () => {
+      const col = th.dataset.col;
+      sortAsc = sortCol === col ? !sortAsc : true;
+      sortCol = col;
+      filteredLeads.sort((a, b) => {
+        const va = String(a[col]||'').toLowerCase();
+        const vb = String(b[col]||'').toLowerCase();
+        return sortAsc ? va.localeCompare(vb) : vb.localeCompare(va);
+      });
+      renderTableFull();
+    });
+  });
+}
+
+function applyFilter(leads, q) {
+  if (!q) return [...leads];
+  return leads.filter(l => Object.values(l).some(v => v && String(v).toLowerCase().includes(q)));
+}
+function getFilterQuery() { return el('filterInput')?.value.trim().toLowerCase() || ''; }
+
+function renderTableFull() {
+  const tbody = el('tableBody');
+  if (!tbody) return;
+  rowCount = filteredLeads.length;
+  if (!filteredLeads.length) {
+    tbody.innerHTML = `<tr id="emptyRow"><td colspan="10">
+      <div class="empty-state">
+        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+        <p>${allLeads.length === 0 ? 'No leads yet' : 'No matches'}</p>
+        <span>${allLeads.length === 0 ? 'Start extraction from the Search tab' : 'Try a different filter'}</span>
+      </div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = filteredLeads.map((l, i) => buildRow(l, i + 1)).join('');
+}
+
+function appendRows(newLeads) {
+  const tbody    = el('tableBody');
+  if (!tbody) return;
+  const emptyRow = el('emptyRow');
+  if (emptyRow) emptyRow.remove();
+
+  const q = getFilterQuery();
+  const toShow = q ? newLeads.filter(l => Object.values(l).some(v => v && String(v).toLowerCase().includes(q))) : newLeads;
+
+  toShow.forEach(lead => {
+    rowCount++;
+    const tmp = document.createElement('tbody');
+    tmp.innerHTML = buildRow(lead, rowCount);
+    const row = tmp.firstElementChild;
+    if (!row) return;
+    row.classList.add('new-row');
+    tbody.appendChild(row);
+  });
+
+  const wrap = document.querySelector('.table-wrap');
+  if (wrap && wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 80) {
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+}
+
+function buildRow(lead, idx) {
+  const e  = v => String(v||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const d  = `<span style="color:#3d444d">—</span>`;
+  const su = url => { try { return new URL(url).hostname.replace('www.',''); } catch { return url; } };
+
+  // Source badge
+  const srcBadge = (lead.platform === 'gmaps' || lead.source === 'google_maps')
+    ? `<span class="src-badge gmaps" title="Google Maps">G</span>`
+    : `<span class="src-badge bing" title="Bing Maps">B</span>`;
+
+  return `<tr>
+    <td class="tc"><input type="checkbox" class="row-ck" data-id="${e(lead.id)}"></td>
+    <td class="tn">${idx}</td>
+    <td class="tp">${srcBadge}</td>
+    <td title="${e(lead.name)}">${e(lead.name)}</td>
+    <td>${lead.phone   ? `<a href="tel:${e(lead.phone)}">${e(lead.phone)}</a>` : d}</td>
+    <td title="${e(lead.address)}">${e(lead.address)||d}</td>
+    <td title="${e(lead.category)}">${e(lead.category)||d}</td>
+    <td>${lead.rating  ? `<span style="color:#f0b429">${e(lead.rating)}</span>${lead.reviews ? ` <span style="color:#484f58">(${e(lead.reviews)})</span>` : ''}` : d}</td>
+    <td title="${e(lead.email)}">${lead.email   ? `<a href="mailto:${e(lead.email)}">${e(lead.email)}</a>`       : d}</td>
+    <td title="${e(lead.website)}">${lead.website ? `<a href="${e(lead.website)}" target="_blank">${e(su(lead.website))}</a>` : d}</td>
+  </tr>`;
+}
+
+// ─── Stats ────────────────────────────────────────────────────────────────────
+function refreshStats() {
+  const tc = el('totalLeadsCount'); if (tc) tc.textContent = allLeads.length;
+  const tb = el('tabCount');
+  if (tb) { tb.textContent = allLeads.length; tb.style.display = allLeads.length > 0 ? 'inline' : 'none'; }
+  updateExportStats();
+}
+
+// ─── Export ───────────────────────────────────────────────────────────────────
+function setupExport() {
+  el('btnCSV') ?.addEventListener('click', exportCSV);
+  el('btnXLSX')?.addEventListener('click', exportXLSX);
+}
+function updateExportStats() {
+  const s = id => el(id);
+  if (s('xTotal')) s('xTotal').textContent = allLeads.length;
+  if (s('xPhone')) s('xPhone').textContent = allLeads.filter(l => l.phone).length;
+  if (s('xEmail')) s('xEmail').textContent = allLeads.filter(l => l.email).length;
+  if (s('xWeb'))   s('xWeb').textContent   = allLeads.filter(l => l.website).length;
+}
+function getFilteredExportLeads() {
+  let leads = [...allLeads];
+  if (el('fPhone')?.checked) leads = leads.filter(l => l.phone);
+  if (el('fEmail')?.checked) leads = leads.filter(l => l.email);
+  if (el('fWeb')?.checked)   leads = leads.filter(l => l.website);
+  if (el('fDedup')?.checked) {
+    const seen = new Set();
+    leads = leads.filter(l => { const k=(l.name||'').toLowerCase().trim(); if(seen.has(k)) return false; seen.add(k); return true; });
+  }
+  return leads;
+}
+function getExportCols() {
+  const keys   = ['name','phone','address','email','website','category','rating','reviews','hours','keyword','source'];
+  const labels = {name:'Business Name',phone:'Phone',address:'Address',email:'Email',website:'Website',category:'Category',rating:'Rating',reviews:'Reviews',hours:'Business Hours',keyword:'Search Keyword',source:'Source'};
+  return keys.filter(k => { const e2 = el(`col-${k}`); return !e2 || e2.checked; }).map(k => ({ key:k, label:labels[k] }));
+}
+function exportCSV() {
+  const leads=getFilteredExportLeads(), cols=getExportCols();
+  if (!leads.length) { alert('No leads to export.'); return; }
+  // Add source column data
+  const leadsWithSource = leads.map(l => ({
+    ...l,
+    source: (l.platform === 'gmaps' || l.source === 'google_maps') ? 'Google Maps' : 'Bing Maps'
+  }));
+  const rows=[cols.map(c=>`"${c.label}"`).join(','),...leadsWithSource.map(l=>cols.map(c=>`"${String(l[c.key]||'').replace(/"/g,'""')}"`).join(','))];
+  triggerDownload('leads_export.csv', new Blob(['\uFEFF'+rows.join('\r\n')],{type:'text/csv;charset=utf-8;'}));
+}
+function exportXLSX() {
+  const leads=getFilteredExportLeads(), cols=getExportCols();
+  if (!leads.length) { alert('No leads to export.'); return; }
+  const leadsWithSource = leads.map(l => ({
+    ...l,
+    source: (l.platform === 'gmaps' || l.source === 'google_maps') ? 'Google Maps' : 'Bing Maps'
+  }));
+  const data=[cols.map(c=>c.label),...leadsWithSource.map(l=>cols.map(c=>l[c.key]||''))];
+  const bytes=Uint8Array.from(atob(buildXLSX(data)),c=>c.charCodeAt(0));
+  triggerDownload('leads_export.xlsx',new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+}
+function triggerDownload(name,blob) {
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name; a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+
+// ─── Keywords ─────────────────────────────────────────────────────────────────
+function setupKeywords() {
+  el('btnGenKw')?.addEventListener('click', () => {
+    const types=lines(el('bizTypes')?.value||'');
+    const locs =lines(el('locations')?.value||'');
+    const tmpl =el('kwTemplate')?.value||'{business} in {location}';
+    if (!types.length||!locs.length) { alert('Enter at least one business type and one location.'); return; }
+    const kws=[];
+    types.forEach(t=>locs.forEach(l=>kws.push(tmpl.replace('{business}',t).replace('{location}',l))));
+    const out=el('kwOutput'); if(out) out.value=kws.join('\n');
+    const cnt=el('kwCount');  if(cnt) cnt.textContent=kws.length;
+    const res=el('kwResult'); if(res) res.style.display='block';
+  });
+  el('btnCopyKw')?.addEventListener('click',()=>{
+    const v=el('kwOutput')?.value||''; 
+    if(!v) return;
+    // Try modern API first, fallback to textarea select
+    if(navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(v).catch(() => fallbackCopy(v));
+    } else {
+      fallbackCopy(v);
+    }
+  });
+  function fallbackCopy(text) {
+    const ta=document.createElement('textarea');
+    ta.value=text; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch(e){}
+    document.body.removeChild(ta);
+  }
+  el('btnUseKw')?.addEventListener('click',()=>{
+    const v=el('kwOutput')?.value||'';
+    const ki=el('keywordsInput'); if(ki) ki.value=v;
+    document.querySelector('[data-tab="search"]')?.click();
+  });
+}
+function lines(s) { return s.trim().split('\n').map(x=>x.trim()).filter(Boolean); }
+
+// ─── Enrichment ───────────────────────────────────────────────────────────────
+let isEnriching = false;
+
+function setupEnrich() {
+  el('btnEnrich')?.addEventListener('click', () => {
+    if (allLeads.length === 0) { alert('No leads to enrich. Extract some first.'); return; }
+    const missing = allLeads.filter(l => !l.email || !l.phone).length;
+    if (!missing) { alert('All leads already have email & phone!'); return; }
+    if (!confirm(`Enrich ${missing} leads with missing data?\n\nThis will:\n• Scrape business websites for email/phone\n• Search Google & Bing for contact info\n\nTabs will open in the background.`)) return;
+    isEnriching = true;
+    chrome.runtime.sendMessage({ action: 'startEnrich' });
+    el('btnEnrich').style.display = 'none';
+    el('btnStopEnrich').style.display = 'inline-flex';
+    el('enrichBar').style.display = 'block';
+  });
+  el('btnStopEnrich')?.addEventListener('click', () => {
+    isEnriching = false;
+    chrome.runtime.sendMessage({ action: 'stopEnrich' });
+    el('btnEnrich').style.display = 'inline-flex';
+    el('btnStopEnrich').style.display = 'none';
+    el('enrichBar').style.display = 'none';
+  });
+}
+
+function handleEnrichUpdate(s) {
+  const { done, total, detail } = s;
+  const bar = el('enrichBar');
+  const doneEl = el('enrichDone');
+  const totalEl = el('enrichTotal');
+  const detailEl = el('enrichDetail');
+  const progBar = el('enrichProgressBar');
+
+  if (bar) bar.style.display = 'block';
+  if (doneEl) doneEl.textContent = done;
+  if (totalEl) totalEl.textContent = total;
+  if (detailEl) detailEl.textContent = detail || '';
+  if (progBar && total > 0) {
+    progBar.style.width = Math.min(100, Math.round((done / total) * 100)) + '%';
+  }
+
+  // Done state
+  if (detail && detail.startsWith('Done!')) {
+    isEnriching = false;
+    el('btnEnrich').style.display = 'inline-flex';
+    el('btnStopEnrich').style.display = 'none';
+    setTimeout(() => { if (bar) bar.style.display = 'none'; }, 4000);
+    // Reload leads table
+    loadLeads().then(() => { renderTableFull(); refreshStats(); });
+  }
+  if (detail && detail.startsWith('Nothing to enrich')) {
+    if (bar) bar.style.display = 'none';
+    el('btnEnrich').style.display = 'inline-flex';
+    el('btnStopEnrich').style.display = 'none';
+    alert(detail);
+  }
+}
+
+// ─── Campaign ─────────────────────────────────────────────────────────────────
+let campMethod = 'gmail';
+
+// ── Predefined HTML email templates ──
+const EMAIL_TEMPLATES = {
+  intro: {
+    subject: 'Quick intro — let\'s connect, {name}',
+    body: `<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e8e8e8">
+<div style="background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);padding:32px 28px;text-align:center">
+<h1 style="color:#fff;margin:0;font-size:22px;font-weight:700">Hello, {name}! 👋</h1>
+<p style="color:rgba(255,255,255,.85);margin:8px 0 0;font-size:14px">We'd love to introduce ourselves</p>
+</div>
+<div style="padding:28px">
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">I recently came across your business and was truly impressed by what you do. We believe there's a great opportunity for us to work together and create mutual value.</p>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">We specialize in helping businesses like yours grow their reach and streamline operations. I'd love to schedule a quick 15-minute call to explore how we can help.</p>
+<div style="text-align:center;margin:24px 0">
+<a href="mailto:{email}" style="display:inline-block;background:linear-gradient(135deg,#667eea,#764ba2);color:#fff;padding:12px 32px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Let's Connect →</a>
+</div>
+<p style="color:#666;font-size:13px;line-height:1.6;margin:0">Looking forward to hearing from you!</p>
+</div>
+<div style="background:#f8f9fa;padding:16px 28px;text-align:center;border-top:1px solid #e8e8e8">
+<p style="color:#999;font-size:11px;margin:0">Sent with ❤️ — Reply directly to this email</p>
+</div></div>`
+  },
+  service: {
+    subject: 'Boost your business, {name} — here\'s how',
+    body: `<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e8e8e8">
+<div style="background:linear-gradient(135deg,#11998e 0%,#38ef7d 100%);padding:32px 28px">
+<h1 style="color:#fff;margin:0;font-size:22px;font-weight:700">🚀 Ready to Grow?</h1>
+<p style="color:rgba(255,255,255,.9);margin:8px 0 0;font-size:14px">Hi {name}, we have something special for you</p>
+</div>
+<div style="padding:28px">
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 20px">Running a business is hard work — we get it. That's why we've built solutions specifically designed to help businesses like yours save time and increase revenue.</p>
+<table style="width:100%;border-collapse:collapse;margin:0 0 20px" cellpadding="0" cellspacing="0">
+<tr><td style="padding:12px;background:#f0fdf4;border-radius:8px 8px 0 0;border-bottom:1px solid #e8e8e8"><strong style="color:#16a34a">✓ Increase Visibility</strong><br><span style="color:#666;font-size:13px">Get found by more customers online</span></td></tr>
+<tr><td style="padding:12px;background:#f0fdf4;border-bottom:1px solid #e8e8e8"><strong style="color:#16a34a">✓ Save Time</strong><br><span style="color:#666;font-size:13px">Automate repetitive tasks and focus on growth</span></td></tr>
+<tr><td style="padding:12px;background:#f0fdf4;border-radius:0 0 8px 8px"><strong style="color:#16a34a">✓ Boost Revenue</strong><br><span style="color:#666;font-size:13px">Convert more leads into paying customers</span></td></tr>
+</table>
+<div style="text-align:center;margin:24px 0">
+<a href="mailto:{email}" style="display:inline-block;background:linear-gradient(135deg,#11998e,#38ef7d);color:#fff;padding:12px 32px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Get Started Today →</a>
+</div>
+</div>
+<div style="background:#f8f9fa;padding:16px 28px;text-align:center;border-top:1px solid #e8e8e8">
+<p style="color:#999;font-size:11px;margin:0">Reply to this email or call us anytime</p>
+</div></div>`
+  },
+  collab: {
+    subject: 'Collaboration idea for {name}',
+    body: `<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e8e8e8">
+<div style="background:linear-gradient(135deg,#f093fb 0%,#f5576c 100%);padding:32px 28px;text-align:center">
+<h1 style="color:#fff;margin:0;font-size:22px;font-weight:700">🌟 Let's Create Something Amazing</h1>
+</div>
+<div style="padding:28px">
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">Hi {name},</p>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">I've been following your work and I'm genuinely impressed. I believe our businesses share a similar vision, and I think there's an exciting opportunity to collaborate.</p>
+<div style="background:linear-gradient(135deg,#fdf2f8,#fce7f3);padding:20px;border-radius:10px;margin:20px 0;border-left:4px solid #f5576c">
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0"><strong>Here's what I'm thinking:</strong><br>A strategic partnership where we combine our strengths to reach new audiences and deliver even more value to our customers.</p>
+</div>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">Would you be open to a quick chat this week? I promise it'll be worth your time.</p>
+<div style="text-align:center;margin:24px 0">
+<a href="mailto:{email}" style="display:inline-block;background:linear-gradient(135deg,#f093fb,#f5576c);color:#fff;padding:12px 32px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">I'm Interested! →</a>
+</div>
+</div>
+<div style="background:#f8f9fa;padding:16px 28px;text-align:center;border-top:1px solid #e8e8e8">
+<p style="color:#999;font-size:11px;margin:0">Looking forward to connecting! ✨</p>
+</div></div>`
+  },
+  followup: {
+    subject: 'Following up — {name}',
+    body: `<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e8e8e8">
+<div style="background:linear-gradient(135deg,#4facfe 0%,#00f2fe 100%);padding:28px;text-align:center">
+<h1 style="color:#fff;margin:0;font-size:20px;font-weight:700">📬 Just Checking In</h1>
+</div>
+<div style="padding:28px">
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">Hi {name},</p>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">I reached out recently and wanted to follow up. I understand you're busy — running a business is no small feat!</p>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">I genuinely believe we can add value to what you're already doing. Even a quick 10-minute conversation could uncover some great opportunities.</p>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 4px"><strong>Would any of these times work?</strong></p>
+<ul style="color:#555;font-size:14px;line-height:1.8;margin:0 0 16px;padding-left:20px">
+<li>This week — mornings or afternoons</li>
+<li>Next week — flexible on timing</li>
+</ul>
+<div style="text-align:center;margin:24px 0">
+<a href="mailto:{email}" style="display:inline-block;background:linear-gradient(135deg,#4facfe,#00f2fe);color:#fff;padding:12px 32px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px">Reply to Schedule →</a>
+</div>
+</div>
+<div style="background:#f8f9fa;padding:16px 28px;text-align:center;border-top:1px solid #e8e8e8">
+<p style="color:#999;font-size:11px;margin:0">No pressure — just let me know 😊</p>
+</div></div>`
+  },
+  promo: {
+    subject: '🎯 Exclusive offer for {name} — limited time',
+    body: `<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;border:1px solid #e8e8e8">
+<div style="background:linear-gradient(135deg,#fa709a 0%,#fee140 100%);padding:32px 28px;text-align:center">
+<p style="color:#fff;font-size:13px;margin:0 0 4px;text-transform:uppercase;letter-spacing:2px;font-weight:600">Limited Time Offer</p>
+<h1 style="color:#fff;margin:0;font-size:28px;font-weight:800">🎯 Special Deal Inside</h1>
+</div>
+<div style="padding:28px">
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 16px">Hi {name},</p>
+<p style="color:#333;font-size:14px;line-height:1.7;margin:0 0 20px">We're running an exclusive promotion for select businesses in your area, and yours made the list! For a limited time, you can take advantage of our premium services at a special rate.</p>
+<div style="background:linear-gradient(135deg,#fff9e6,#fff3cd);padding:20px;border-radius:10px;margin:20px 0;text-align:center;border:2px dashed #f59e0b">
+<p style="font-size:28px;font-weight:800;color:#d97706;margin:0">Save 30%</p>
+<p style="color:#92400e;font-size:13px;margin:6px 0 0">On your first month — use code: <strong>WELCOME30</strong></p>
+</div>
+<div style="text-align:center;margin:24px 0">
+<a href="mailto:{email}" style="display:inline-block;background:linear-gradient(135deg,#fa709a,#fee140);color:#fff;padding:14px 36px;border-radius:8px;text-decoration:none;font-weight:700;font-size:15px;text-shadow:0 1px 2px rgba(0,0,0,.15)">Claim Your Offer →</a>
+</div>
+<p style="color:#999;font-size:12px;text-align:center;margin:0">⏰ Offer expires in 7 days</p>
+</div>
+<div style="background:#f8f9fa;padding:16px 28px;text-align:center;border-top:1px solid #e8e8e8">
+<p style="color:#999;font-size:11px;margin:0">Reply to learn more or unsubscribe anytime</p>
+</div></div>`
+  }
+};
+
+function setupCampaign() {
+  // Method toggle
+  el('btnMethodGmail')?.addEventListener('click', () => { campMethod = 'gmail'; updateMethodUI(); });
+  el('btnMethodSMTP')?.addEventListener('click',  () => { campMethod = 'smtp';  updateMethodUI(); });
+
+  // Template selector
+  el('campTemplate')?.addEventListener('change', (e) => {
+    const key = e.target.value;
+    if (key === 'custom') return;
+    const t = EMAIL_TEMPLATES[key];
+    if (t) {
+      el('campSubject').value = t.subject;
+      el('campBody').value = t.body;
+    }
+  });
+
+  // Save Template
+  el('btnSaveTemplate')?.addEventListener('click', async () => {
+    const name = prompt('Enter a name for this custom template:');
+    if (!name) return;
+    const key = 'custom_' + Date.now();
+    const data = await chrome.storage.local.get(['customTemplates']);
+    const custom = data.customTemplates || {};
+    custom[key] = {
+      name: name,
+      subject: el('campSubject')?.value || '',
+      body: el('campBody')?.value || ''
+    };
+    await chrome.storage.local.set({ customTemplates: custom });
+    EMAIL_TEMPLATES[key] = custom[key];
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = `⭐ ${name}`;
+    el('campTemplate')?.appendChild(opt);
+    if (el('campTemplate')) el('campTemplate').value = key;
+    showStaticStatus('done', '✓ Template saved!');
+  });
+
+  // Preview
+  el('btnPreviewEmail')?.addEventListener('click', previewEmail);
+
+  // Save config
+  el('btnSaveSmtp')?.addEventListener('click', saveCampConfig);
+  // Test send
+  el('btnTestEmail')?.addEventListener('click', testEmail);
+  // Start campaign
+  el('btnStartCamp')?.addEventListener('click', startCampaign);
+  el('btnPauseCamp')?.addEventListener('click', () => chrome.runtime.sendMessage({ action: 'pauseCampaign' }));
+  el('btnResumeCamp')?.addEventListener('click', () => chrome.runtime.sendMessage({ action: 'resumeCampaign' }));
+  el('btnStopCamp')?.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ action: 'stopCampaign' });
+    setCampRunUI(false);
+  });
+  el('btnExportSent')?.addEventListener('click', exportSentLog);
+
+  // Load saved config
+  loadCampConfig();
+}
+
+function updateMethodUI() {
+  el('btnMethodGmail').classList.toggle('active', campMethod === 'gmail');
+  el('btnMethodSMTP').classList.toggle('active', campMethod === 'smtp');
+  el('gmailConfig').style.display = campMethod === 'gmail' ? 'block' : 'none';
+  el('smtpConfig').style.display  = campMethod === 'smtp'  ? 'block' : 'none';
+}
+
+async function saveCampConfig() {
+  const config = campMethod === 'gmail'
+    ? { method: 'gmail', host: 'smtp.gmail.com', port: 465, username: el('gmailEmail')?.value || '', password: el('gmailAppPass')?.value || '', from: el('gmailEmail')?.value || '' }
+    : { method: 'smtp', host: el('smtpHost')?.value || '', port: parseInt(el('smtpPort')?.value) || 587, username: el('smtpUser')?.value || '', password: el('smtpPass')?.value || '', from: el('smtpFrom')?.value || '' };
+  
+  await chrome.storage.local.set({ campConfig: config });
+  showStaticStatus('done', '✓ Email config saved.');
+}
+
+async function loadCampConfig() {
+  const data = await chrome.storage.local.get(['campConfig', 'campCompose', 'campSentLog', 'customTemplates']);
+  const c = data.campConfig;
+  if (c) {
+    campMethod = c.method || 'gmail';
+    updateMethodUI();
+    if (c.method === 'gmail') {
+      if (el('gmailEmail'))  el('gmailEmail').value  = c.username || '';
+      if (el('gmailAppPass')) el('gmailAppPass').value = c.password || '';
+    } else {
+      if (el('smtpHost')) el('smtpHost').value = c.host || '';
+      if (el('smtpPort')) el('smtpPort').value = c.port || 587;
+      if (el('smtpUser')) el('smtpUser').value = c.username || '';
+      if (el('smtpPass')) el('smtpPass').value = c.password || '';
+      if (el('smtpFrom')) el('smtpFrom').value = c.from || '';
+    }
+  }
+  
+  // Load custom templates
+  const customTpl = data.customTemplates;
+  if (customTpl) {
+    for (const [key, tpl] of Object.entries(customTpl)) {
+      EMAIL_TEMPLATES[key] = tpl;
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = `⭐ ${tpl.name}`;
+      el('campTemplate')?.appendChild(opt);
+    }
+  }
+
+  // Set default delay if not already set by HTML
+  if (el('campDelay') && !el('campDelay').value) {
+    el('campDelay').value = '5000';
+  }
+  updateRecipientCount();
+  if (data.campSentLog && data.campSentLog.length > 0) renderSentLog(data.campSentLog);
+}
+
+function previewEmail() {
+  const body = el('campBody')?.value || '';
+  const subject = el('campSubject')?.value || '';
+  // Fill with sample data
+  const sample = { name: 'John\'s Pizza', email: 'john@pizzashop.com', phone: '+1 555-1234', address: '123 Main St' };
+  const filled = body.replace(/\{name\}/gi, sample.name).replace(/\{email\}/gi, sample.email)
+    .replace(/\{phone\}/gi, sample.phone).replace(/\{address\}/gi, sample.address);
+  const win = window.open('', '_blank', 'width=660,height=600');
+  win.document.write(`<!DOCTYPE html><html><head><title>Preview: ${subject}</title>
+<style>body{margin:0;padding:20px;background:#f5f5f5;font-family:Arial,sans-serif}
+.subj{padding:12px 20px;background:#fff;border-bottom:1px solid #ddd;font-size:14px;color:#333}
+.subj strong{color:#666;font-size:12px}</style></head><body>
+<div class="subj"><strong>Subject:</strong> ${subject.replace(/\{name\}/gi, sample.name)}</div>
+<div style="padding:20px">${filled}</div></body></html>`);
+  win.document.close();
+}
+
+function updateRecipientCount() {
+  const count = allLeads.filter(l => l.email).length;
+  const info = el('campRecipientInfo');
+  if (info) info.textContent = `${count} leads with email`;
+}
+
+async function testEmail() {
+  await saveCampConfig();
+  const to = prompt('Enter test email address:');
+  if (!to) return;
+  const subject = el('campSubject')?.value || 'Test Email';
+  const body = el('campBody')?.value || 'This is a test email from Maps Leads Extractor.';
+  showStaticStatus('running', 'Sending test email...');
+  chrome.runtime.sendMessage({ action: 'sendTestEmail', to, subject, body }, r => {
+    if (r && r.ok) showStaticStatus('done', 'Test email sent successfully!');
+    else showStaticStatus('error', 'Test failed: ' + (r?.error || 'Unknown error'));
+  });
+}
+
+async function startCampaign() {
+  await saveCampConfig();
+  const recipients = allLeads.filter(l => l.email);
+  if (!recipients.length) { alert('No leads with email addresses.'); return; }
+  const subject = el('campSubject')?.value;
+  const body = el('campBody')?.value;
+  if (!subject || !body) { alert('Please enter subject and body.'); return; }
+  const delay = parseInt(el('campDelay')?.value) || 5000;
+  const skipSent = el('campSkipSent')?.checked;
+  if (!confirm(`Send to ${recipients.length} recipients?\n\nDelay: ${delay/1000}s between emails.`)) return;
+
+  setCampRunUI(true);
+  chrome.runtime.sendMessage({
+    action: 'startCampaign',
+    recipients: recipients.map(l => ({ email: l.email, name: l.name, phone: l.phone || '', address: l.address || '' })),
+    subject, body, delay, skipSent
+  });
+}
+
+function setCampRunUI(running) {
+  const main = el('btnStartCamp')?.parentElement;
+  const run  = el('campRunBtns');
+  const prog = el('campProgress');
+  if (main) main.style.display = running ? 'none' : 'flex';
+  if (run)  run.style.display  = running ? 'flex' : 'none';
+  if (prog) prog.style.display = running ? 'block' : (prog.style.display === 'block' ? 'block' : 'none');
+}
+
+function handleCampUpdate(s) {
+  const { sent, failed, pending, current, status, log } = s;
+  const prog = el('campProgress');
+  if (prog) prog.style.display = 'block';
+  if (el('cSent'))    el('cSent').textContent    = sent || 0;
+  if (el('cFailed'))  el('cFailed').textContent  = failed || 0;
+  if (el('cPending')) el('cPending').textContent = pending || 0;
+  if (el('campCurrent')) el('campCurrent').textContent = current || '';
+  const total = (sent||0) + (failed||0) + (pending||0);
+  const pct = total > 0 ? Math.round(((sent||0) + (failed||0)) / total * 100) : 0;
+  if (el('campBar')) el('campBar').style.width = pct + '%';
+  if (log && log.length) renderSentLog(log);
+
+  // Handle pause/resume button state
+  if (status === 'paused') {
+    if (el('btnPauseCamp'))  el('btnPauseCamp').style.display  = 'none';
+    if (el('btnResumeCamp')) el('btnResumeCamp').style.display = 'inline-flex';
+  } else if (status === 'running') {
+    if (el('btnPauseCamp'))  el('btnPauseCamp').style.display  = 'inline-flex';
+    if (el('btnResumeCamp')) el('btnResumeCamp').style.display = 'none';
+  }
+  if (status === 'done' || status === 'stopped') {
+    setCampRunUI(false);
+    if (prog) prog.style.display = 'block'; // keep showing final stats
+  }
+}
+
+function renderSentLog(log) {
+  const sec = el('campSentSection');
+  const wrap = el('campLog');
+  const count = el('sentLogCount');
+  if (sec) sec.style.display = 'block';
+  if (count) count.textContent = log.length;
+  if (!wrap) return;
+  wrap.innerHTML = log.slice(-50).reverse().map(item => {
+    const icon = item.ok ? '✓' : '✗';
+    const cls  = item.ok ? 'camp-log-ok' : 'camp-log-fail';
+    const time = new Date(item.ts).toLocaleTimeString();
+    return `<div class="camp-log-item"><span class="${cls}">${icon}</span><span class="camp-log-email">${item.email}</span><span class="camp-log-time">${time}</span></div>`;
+  }).join('');
+}
+
+async function exportSentLog() {
+  const data = await chrome.storage.local.get(['campSentLog']);
+  const log = (data.campSentLog || []).filter(l => l.ok);
+  if (!log.length) { alert('No successful sends to export.'); return; }
+  const rows = ['Email,Name,Sent At', ...log.map(l =>
+    `"${l.email}","${(l.name||'').replace(/"/g,'""')}","${new Date(l.ts).toISOString()}"`
+  )];
+  const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = 'sent_emails.csv'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
