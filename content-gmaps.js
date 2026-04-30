@@ -11,15 +11,17 @@
   let urlWatcher = null;
   let pollTimer = null;
   let scrollTimer = null;
+  let healthTimer = null;       // heartbeat: re-attaches observer if DOM replaced
+  let observedNode = null;      // the DOM node currently being observed
   let processedIds = new Set();
   let collected = 0;
   let currentLimit = 0;
   let currentOpts = {};
   let debounceTimer = null;
   let lastUrl = location.href;
-  let detailQueue = [];      // Cards waiting for detail extraction
+  let detailQueue = [];         // Cards waiting for detail extraction
   let isProcessingDetail = false;
-  let savedSearchUrl = '';     // URL to return to after detail extraction
+  let savedSearchUrl = '';      // URL to return to after detail extraction
 
   // ─── Message listener ──────────────────────────────────────────────────────
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -63,20 +65,8 @@
       // Initial extraction
       runExtraction();
 
-      // ── Find stable parent for observer ──
-      const stableParent = document.querySelector('#content-container')
-        || document.querySelector('[role="main"]')
-        || panel.parentElement
-        || panel;
-
-      observer = new MutationObserver(() => {
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => {
-          if (!monitoring || isProcessingDetail) return;
-          runExtraction();
-        }, 600);
-      });
-      observer.observe(stableParent, { childList: true, subtree: true });
+      // Attach observer to stable parent
+      attachObserver(panel);
 
       // Backup polling
       pollTimer = setInterval(() => {
@@ -93,6 +83,26 @@
         const freshPanel = findResultsPanel();
         if (freshPanel) autoScrollList(freshPanel);
       }, 3500);
+
+      // ── Health-check: detect when Google Maps replaces the observed DOM node ──
+      // This is the #1 cause of scraping stopping: the panel gets fully replaced
+      // (e.g. after clicking a card and coming back) and the observer silently dies.
+      healthTimer = setInterval(() => {
+        if (!monitoring || isProcessingDetail) return;
+        // If our observed node is no longer in the document, re-attach
+        if (observedNode && !document.body.contains(observedNode)) {
+          console.log('[GMaps] Observed node removed from DOM — reconnecting observer...');
+          const freshPanel = findResultsPanel();
+          if (freshPanel) {
+            attachObserver(freshPanel);
+            runExtraction(); // pick up new cards
+          }
+        } else if (!observedNode) {
+          // Observer was never attached (edge case) — try now
+          const freshPanel = findResultsPanel();
+          if (freshPanel) attachObserver(freshPanel);
+        }
+      }, 2000);
     });
   }
 
@@ -101,13 +111,33 @@
     monitoring = false;
     isProcessingDetail = false;
     detailQueue = [];
-    if (observer) { observer.disconnect(); observer = null; }
-    if (urlWatcher) { clearInterval(urlWatcher); urlWatcher = null; }
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    if (scrollTimer) { clearInterval(scrollTimer); scrollTimer = null; }
+    if (observer)     { observer.disconnect();     observer = null; }
+    if (urlWatcher)   { clearInterval(urlWatcher);  urlWatcher = null; }
+    if (pollTimer)    { clearInterval(pollTimer);   pollTimer = null; }
+    if (scrollTimer)  { clearInterval(scrollTimer); scrollTimer = null; }
+    if (healthTimer)  { clearInterval(healthTimer); healthTimer = null; }
+    observedNode = null;
     clearTimeout(debounceTimer);
     removeBadge();
     sendProgress(collected, collected, [], 'stopped', `Stopped. Collected ${collected} leads.`);
+  }
+
+  // ─── Attach (or re-attach) MutationObserver to the results panel ──────────
+  function attachObserver(panel) {
+    if (observer) observer.disconnect();
+    const target = document.querySelector('#content-container')
+      || document.querySelector('[role="main"]')
+      || panel.parentElement
+      || panel;
+    observedNode = target;
+    observer = new MutationObserver(() => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (!monitoring || isProcessingDetail) return;
+        runExtraction();
+      }, 600);
+    });
+    observer.observe(target, { childList: true, subtree: true });
   }
 
   // ─── URL change watcher ─────────────────────────────────────────
@@ -203,8 +233,7 @@
         Object.assign(lead, detailData);
       } catch (err) {
         console.warn('[GMaps] Detail extraction failed for', lead.name, err.message);
-        // Recovery: force back to search
-        await forceBackToSearch();
+        await goBackToResults();
       }
 
       // Clean up internal properties
@@ -216,18 +245,21 @@
       sendProgress(collected, collected + detailQueue.length, [lead], 'running',
         `${collected} extracted — ${detailQueue.length} in queue`);
 
-      // Delay between extractions
-      if (detailQueue.length > 0) {
-        await sleep(800);
+      // Wait for the results panel to reappear before processing next item.
+      // Google Maps replaces DOM after back-navigation, which kills the observer
+      // — re-attaching here keeps scraping alive.
+      if (detailQueue.length > 0 && monitoring) {
+        const panelBack = await waitForPanel(6000);
+        if (panelBack) attachObserver(panelBack);
+        await sleep(300);
       }
     }
 
     isProcessingDetail = false;
 
-    // Final safety: ensure we're back on search
-    if (!location.href.includes('/search/')) {
-      await forceBackToSearch();
-    }
+    // Re-attach observer after queue finishes — DOM may have been replaced
+    const finalPanel = findResultsPanel();
+    if (finalPanel) attachObserver(finalPanel);
   }
 
   async function extractFromDetailPanel(lead) {
@@ -364,30 +396,40 @@
     return null;
   }
 
-  // ─── Back navigation — uses saved URL as primary, history as fallback ─────
+  // ─── Back navigation: click UI Back button then wait for cards ───────────
   async function goBackToResults() {
-    // Method 1: Try history.back() first (faster, preserves scroll position)
-    const urlBefore = location.href;
-    window.history.back();
-    await sleep(1500);
-
-    // Check if we actually went back to search
-    if (location.href.includes('/search/')) {
-      await sleep(300); // settle
-      return;
+    // Method 1: Click the Maps UI Back/Close button (true SPA navigation, no reload)
+    const backBtn = document.querySelector(
+      'button[aria-label="Back"], button[aria-label="Close"], ' +
+      'button[aria-label="Back to results"], button[jsaction*="back"]'
+    );
+    if (backBtn) {
+      backBtn.click();
+      const ok = await waitForCards(5000);
+      if (ok) return;
     }
 
-    // Method 2: If history.back didn't work, force navigate to saved URL
-    await forceBackToSearch();
+    // Method 2: Browser history back
+    window.history.back();
+    await waitForCards(5000);
+  }
+
+  // ─── Wait until result cards appear in the DOM ─────────────────────────────
+  function waitForCards(timeout) {
+    return new Promise(resolve => {
+      const start = Date.now();
+      const check = () => {
+        if (document.querySelectorAll('a.hfpxzc').length > 0) { resolve(true); return; }
+        if (Date.now() - start > timeout) { resolve(false); return; }
+        setTimeout(check, 300);
+      };
+      check();
+    });
   }
 
   async function forceBackToSearch() {
     if (!savedSearchUrl || location.href.includes('/search/')) return;
-
-    // Direct navigation to the saved search URL
     location.href = savedSearchUrl;
-
-    // Wait for the page to finish loading (URL changes + cards appear)
     await waitForSearchReady(10000);
     await sleep(800);
   }
