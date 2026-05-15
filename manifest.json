@@ -58,6 +58,15 @@
       "js": ["content-gmaps.js"],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.linkedin.com/search/results/people/*",
+        "https://www.linkedin.com/in/*"
+      ],
+      "js": ["content-linkedin.js"],
+      "run_at": "document_idle",
+      "all_frames": false
     }
   ],
   "icons": {

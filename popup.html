@@ -106,6 +106,10 @@
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
       Campaign
     </button>
+    <button class="tab-btn" data-tab="linkedin" id="tabLinkedIn">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="2" width="20" height="20" rx="4"/><path d="M7 10v7M7 7v.01M12 17v-4c0-1.1.9-2 2-2s2 .9 2 2v4M12 10v7"/></svg>
+      LinkedIn
+    </button>
   </nav>
 
   <!-- ════════════ Tab: SEARCH ════════════ -->
@@ -425,6 +429,110 @@
       </div>
       <div class="camp-log-wrap"><div class="camp-log" id="campLog"></div></div>
     </div>
+  </div>
+
+  <!-- ══════════ Tab: LINKEDIN ══════════ -->
+  <div class="tab-pane" id="tab-linkedin">
+
+    <!-- Login warning -->
+    <div class="li-login-warn" id="liLoginWarn" style="display:none">
+      <div class="li-login-icon">🔒</div>
+      <p>You must be logged in to LinkedIn.<br>Please <strong>open LinkedIn</strong> in your browser and sign in, then come back.</p>
+      <button id="btnOpenLinkedIn" class="btn btn-start" style="margin-top:10px;width:100%">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="4"/><path d="M7 10v7M7 7v.01M12 17v-4c0-1.1.9-2 2-2s2 .9 2 2v4M12 10v7"/></svg>
+        Open LinkedIn
+      </button>
+    </div>
+
+    <!-- Search config -->
+    <div class="li-config" id="liConfig">
+      <div class="field-label" style="margin-bottom:6px">Search Query</div>
+      <div style="display:flex;gap:6px;margin-bottom:12px">
+        <input type="text" id="liKeyword" class="search-input" placeholder="e.g. founders, CEO, HR manager…" style="flex:1">
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
+        <div>
+          <div class="field-label" style="margin-bottom:4px">Location</div>
+          <input type="text" id="liLocation" class="search-input" placeholder="e.g. United States">
+        </div>
+        <div>
+          <div class="field-label" style="margin-bottom:4px">Limit</div>
+          <input type="number" id="liLimit" class="search-input" placeholder="0 = unlimited" min="0" value="0">
+        </div>
+      </div>
+
+      <div class="field-label" style="margin-bottom:6px">Connection Degree</div>
+      <div style="display:flex;gap:6px;margin-bottom:12px">
+        <label class="li-deg-btn"><input type="checkbox" class="li-deg" value="F"> 1st</label>
+        <label class="li-deg-btn"><input type="checkbox" class="li-deg" value="S" checked> 2nd</label>
+        <label class="li-deg-btn"><input type="checkbox" class="li-deg" value="O" checked> 3rd+</label>
+      </div>
+
+      <div style="display:flex;gap:6px;margin-bottom:12px">
+        <label class="check-item"><input type="checkbox" id="liVisitProfiles"><span class="ck"></span>Visit each profile for contact info (slower)</label>
+      </div>
+
+      <!-- Status -->
+      <div class="li-status-row" id="liStatusRow" style="display:none">
+        <div class="li-stat-pill" id="liStatCollected"><span class="li-stat-num" id="liCollectedNum">0</span><span class="li-stat-lbl">Collected</span></div>
+        <div class="li-stat-pill"><span class="li-stat-num" id="liPendingNum">0</span><span class="li-stat-lbl">Pending</span></div>
+        <div class="li-stat-pill"><span class="li-stat-num" id="liEnrichedNum">0</span><span class="li-stat-lbl">Enriched</span></div>
+      </div>
+      <div class="li-msg" id="liMsg"></div>
+
+      <div class="btn-row">
+        <button id="btnStartLinkedIn" class="btn btn-start">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Search &amp; Extract
+        </button>
+        <button id="btnStopLinkedIn" class="btn btn-danger" style="display:none">⏹ Stop</button>
+        <button id="btnEnrichLinkedIn" class="btn btn-ghost" style="border-color:rgba(16,185,129,.3);color:#10b981;" title="Enrich missing emails &amp; phones from the web">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4"/></svg>
+          Enrich
+        </button>
+        <button id="btnExportLinkedIn" class="btn btn-ghost">⬇ Export</button>
+      </div>
+    </div>
+
+    <!-- Results table -->
+    <div class="li-results-wrap" id="liResultsWrap" style="display:none">
+      <div class="toolbar">
+        <div class="toolbar-meta">
+          <span id="liResultCount" class="result-count">0 profiles</span>
+          <input type="text" id="liSearch" class="search-filter" placeholder="Filter…">
+        </div>
+        <div class="toolbar-actions">
+          <button id="btnLiSelAll" class="btn btn-xs btn-ghost">Select All</button>
+          <button id="btnLiDelSel" class="btn btn-xs btn-danger">Delete</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="leads-table" id="liTable">
+          <thead>
+            <tr>
+              <th style="width:28px"><input type="checkbox" id="liCheckAll"></th>
+              <th>Name</th>
+              <th>Title</th>
+              <th>Company</th>
+              <th>Location</th>
+              <th>Email</th>
+              <th>Phone</th>
+              <th>LinkedIn</th>
+            </tr>
+          </thead>
+          <tbody id="liTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Empty state -->
+    <div class="li-empty" id="liEmpty">
+      <div style="font-size:32px;margin-bottom:10px">🔗</div>
+      <div style="font-weight:600;margin-bottom:6px">LinkedIn Outreach</div>
+      <div style="font-size:12px;color:var(--muted)">Search for people on LinkedIn and extract their professional details. Missing emails &amp; phones are automatically enriched from the web.</div>
+    </div>
+
   </div>
 
   <script src="export.js"></script>

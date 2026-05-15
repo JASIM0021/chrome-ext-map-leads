@@ -466,3 +466,96 @@ body {
 .template-preview-toggle {
   display: flex; justify-content: flex-end; margin-top: -6px; margin-bottom: 12px;
 }
+
+/* ══════════ LinkedIn Tab ══════════ */
+.li-login-warn {
+  text-align: center; padding: 28px 20px;
+  background: rgba(10,102,194,.07); border: 1px solid rgba(10,102,194,.25);
+  border-radius: 10px; margin-bottom: 12px;
+}
+.li-login-icon { font-size: 32px; margin-bottom: 10px; }
+.li-login-warn p { font-size: 12px; color: #8b949e; line-height: 1.6; }
+
+.li-config { /* no extra styles needed — reuses existing .field-label etc. */ }
+
+.li-deg-btn {
+  display: flex; align-items: center; gap: 5px;
+  padding: 5px 12px; border-radius: 6px; font-size: 11px; font-weight: 600;
+  background: #161b22; border: 1px solid #30363d; color: #8b949e;
+  cursor: pointer; transition: all .15s;
+}
+.li-deg-btn:has(input:checked) {
+  background: rgba(10,102,194,.12); border-color: rgba(10,102,194,.5); color: #0a66c2;
+}
+.li-deg-btn input { display: none; }
+
+.li-status-row {
+  display: flex; gap: 6px; margin-bottom: 10px;
+}
+.li-stat-pill {
+  flex: 1; text-align: center; padding: 8px 4px;
+  background: rgba(10,102,194,.07); border: 1px solid rgba(10,102,194,.2); border-radius: 8px;
+}
+.li-stat-num { display: block; font-size: 20px; font-weight: 800; color: #0a66c2; line-height: 1; }
+.li-stat-lbl { font-size: 9px; color: #6e7681; text-transform: uppercase; letter-spacing: .5px; margin-top: 2px; display: block; }
+
+.li-msg {
+  font-size: 11px; color: #8b949e; min-height: 16px;
+  margin-bottom: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* Results area */
+.li-results-wrap .toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 8px; gap: 8px;
+}
+.li-results-wrap .toolbar-meta { display: flex; align-items: center; gap: 8px; flex: 1; }
+.result-count { font-size: 11px; color: #8b949e; white-space: nowrap; }
+.search-filter {
+  flex: 1; background: #21262d; border: 1px solid #30363d; border-radius: 6px;
+  color: #e6edf3; font-size: 11px; padding: 5px 8px; outline: none;
+  transition: border-color .15s;
+}
+.search-filter:focus { border-color: #0a66c2; }
+.search-filter::placeholder { color: #484f58; }
+
+.leads-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.leads-table thead th {
+  background: #161b22; padding: 6px 8px;
+  font-size: 10px; font-weight: 600; color: #6e7681;
+  text-transform: uppercase; letter-spacing: .4px;
+  border-bottom: 1px solid #21262d;
+  position: sticky; top: 0; z-index: 5; white-space: nowrap;
+}
+.leads-table tbody tr { border-bottom: 1px solid #161b22; transition: background .1s; }
+.leads-table tbody tr:hover { background: #161b22; }
+.leads-table tbody td {
+  padding: 5px 8px; color: #c9d1d9;
+  max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.leads-table tbody td a { color: #0a66c2; text-decoration: none; }
+.leads-table tbody td a:hover { text-decoration: underline; }
+.li-results-wrap .table-wrap {
+  border: 1px solid #21262d; border-radius: 6px;
+  overflow: auto; max-height: 340px;
+}
+
+/* Empty state */
+.li-empty {
+  text-align: center; padding: 40px 20px; color: #484f58;
+  line-height: 1.6;
+}
+
+/* Active tab — LinkedIn gets blue underline like other tabs */
+.tab-btn.active[data-tab="linkedin"] {
+  color: #0a66c2; border-bottom-color: #0a66c2;
+}
+
+/* search-input reuse */
+.search-input {
+  width: 100%; background: #21262d; border: 1px solid #30363d; border-radius: 6px;
+  color: #e6edf3; font-size: 12px; padding: 7px 9px; font-family: inherit; outline: none;
+  transition: border-color .15s;
+}
+.search-input:focus { border-color: #0a66c2; box-shadow: 0 0 0 2px rgba(10,102,194,.12); }
+.search-input::placeholder { color: #484f58; }

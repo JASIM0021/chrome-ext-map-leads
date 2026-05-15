@@ -127,7 +127,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     enrichRunning = true;
     startKeepalive();
     openProgressWindow().catch(() => {});
-    runEnrichment().catch(e => console.error('[BG] enrich error:', e));
+    runEnrichment(msg.targetKey || 'leads').catch(e => console.error('[BG] enrich error:', e));
     sendResponse({ ok: true });
     return false;
   }
@@ -173,6 +173,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     openProgressWindow().catch(() => {});
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (msg.action === 'startLinkedInMain') {
+    startLinkedInScraper(msg.url, msg.limit, msg.options).catch(console.error);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.action === 'stopLinkedInMain') {
+    stopLinkedInScraper();
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.action === 'liProgress') {
+    handleLiProgress(msg).catch(console.error);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.action === 'liNotLoggedIn') {
+    chrome.storage.local.set({ liStatus: { status: 'error_login' } });
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.action === 'liGetContactInfo') {
+    fetchLiContactInfo(msg.url).then(res => sendResponse(res)).catch(() => sendResponse({}));
+    return true; // async
   }
 
   return false;
@@ -517,9 +542,9 @@ function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 // ENRICHMENT ENGINE — fills missing email/phone from websites & search dorking
 // ═══════════════════════════════════════════════════════════════════════════════
 
-async function runEnrichment() {
-  const data = await chrome.storage.local.get(['leads']);
-  const leads = data.leads || [];
+async function runEnrichment(storageKey = 'leads') {
+  const data = await chrome.storage.local.get([storageKey]);
+  const leads = data[storageKey] || [];
   const toEnrich = leads.filter(l => !l.email || !l.phone);
   if (!toEnrich.length) {
     setEnrichStatus(0, 0, 'Nothing to enrich — all leads have email & phone.');
@@ -565,10 +590,10 @@ async function runEnrichment() {
       if (foundPhone) leads[idx].phone = foundPhone;
     }
     done++;
-    if (done % 3 === 0) await chrome.storage.local.set({ leads });
+    if (done % 3 === 0) await chrome.storage.local.set({ [storageKey]: leads });
     await sleep(300);
   }
-  await chrome.storage.local.set({ leads });
+  await chrome.storage.local.set({ [storageKey]: leads });
   enrichRunning = false;
   stopKeepalive();
   setEnrichStatus(done, toEnrich.length, 'Done! Reload results to see updates.');
@@ -775,3 +800,117 @@ function setCampStatus(sent, failed, pending, current, status, log) {
   });
 }
 
+// ============================================================================
+// LINKEDIN LOGIC
+// ============================================================================
+
+let liRunning = false;
+let liTabId = null;
+
+async function startLinkedInScraper(url, limit, options) {
+  liRunning = true;
+  startKeepalive();
+  openProgressWindow().catch(() => {});
+
+  await chrome.storage.local.set({ 
+    liStatus: { status: 'running', collected: 0, newLeads: 0, message: 'Opening LinkedIn...' } 
+  });
+
+  const tab = await chrome.tabs.create({ url, active: true });
+  liTabId = tab.id;
+
+  // Wait for tab to load, then inject content script if not already there
+  setTimeout(() => {
+    chrome.tabs.sendMessage(liTabId, { action: 'startLinkedIn', limit, options }, (resp) => {
+      if (chrome.runtime.lastError || !resp) {
+        // Try injecting
+        chrome.scripting.executeScript({
+          target: { tabId: liTabId },
+          files: ['content-linkedin.js']
+        }).then(() => {
+          chrome.tabs.sendMessage(liTabId, { action: 'startLinkedIn', limit, options });
+        }).catch(err => {
+          chrome.storage.local.set({ liStatus: { status: 'error', message: err.message } });
+        });
+      }
+    });
+  }, 3000);
+}
+
+function stopLinkedInScraper() {
+  liRunning = false;
+  stopKeepalive();
+  if (liTabId) {
+    chrome.tabs.sendMessage(liTabId, { action: 'stopLinkedIn' }).catch(()=>{});
+  }
+  chrome.storage.local.set({ liStatus: { status: 'stopped', message: 'Stopped by user' } });
+}
+
+async function handleLiProgress(msg) {
+  const { collected, newLeads, status, message } = msg;
+  
+  if (newLeads && newLeads.length > 0) {
+    const { liLeads } = await chrome.storage.local.get('liLeads');
+    const existing = liLeads || [];
+    
+    // Deduplicate
+    const ids = new Set(existing.map(l => l.linkedinUrl).filter(Boolean));
+    const toAdd = newLeads.filter(l => !ids.has(l.linkedinUrl));
+    
+    if (toAdd.length > 0) {
+      await chrome.storage.local.set({ liLeads: [...existing, ...toAdd] });
+    }
+  }
+
+  await chrome.storage.local.set({ 
+    liStatus: { status, collected, message } 
+  });
+
+  if (status === 'stopped' || status === 'done' || status === 'error_login') {
+    liRunning = false;
+    stopKeepalive();
+  }
+}
+
+async function fetchLiContactInfo(profileUrl) {
+  // Opens the profile in a hidden/background tab, clicks the "Contact info" modal, 
+  // extracts email/phone, then closes the tab.
+  try {
+    const tab = await chrome.tabs.create({ url: profileUrl, active: false });
+    
+    // Wait for load
+    await new Promise(r => setTimeout(r, 4000));
+
+    // Inject temporary extraction script
+    const res = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        return new Promise((resolve) => {
+          const contactBtn = document.querySelector('a#top-card-text-details-contact-info');
+          if (!contactBtn) return resolve({});
+          contactBtn.click();
+          
+          setTimeout(() => {
+            const data = {};
+            const section = document.querySelector('.pv-contact-info');
+            if (section) {
+              const emailEl = section.querySelector('.ci-email a');
+              if (emailEl) data.email = emailEl.textContent.trim();
+              
+              const phoneEl = section.querySelector('.ci-phone span');
+              if (phoneEl) data.phone = phoneEl.textContent.trim();
+            }
+            document.querySelector('button[aria-label="Dismiss"]')?.click();
+            resolve(data);
+          }, 1500);
+        });
+      }
+    });
+
+    await chrome.tabs.remove(tab.id);
+    return (res && res[0] && res[0].result) ? res[0].result : {};
+  } catch (e) {
+    console.error('fetchLiContactInfo error:', e);
+    return {};
+  }
+}

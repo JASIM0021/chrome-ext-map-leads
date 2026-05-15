@@ -41,6 +41,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupKeywords();
   setupCampaign();
   setupProgressWindow();
+  setupLinkedIn();
   renderTableFull();
   refreshStats();
   checkForMapsTabs();
@@ -64,6 +65,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     if (changes.campStatus) {
       handleCampUpdate(changes.campStatus.newValue || {});
+    }
+    if (changes.liStatus) {
+      handleLinkedInUpdate(changes.liStatus.newValue || {});
+    }
+    if (changes.liLeads) {
+      renderLinkedInTable(changes.liLeads.newValue || []);
     }
   });
 });
@@ -576,7 +583,10 @@ function handleEnrichUpdate(s) {
   const detailEl = el('enrichDetail');
   const progBar = el('enrichProgressBar');
 
-  if (bar) bar.style.display = 'block';
+  // Update generic enrich bar if visible
+  if (bar && el('btnEnrich')?.style.display === 'none') {
+    bar.style.display = 'block';
+  }
   if (doneEl) doneEl.textContent = done;
   if (totalEl) totalEl.textContent = total;
   if (detailEl) detailEl.textContent = detail || '';
@@ -584,12 +594,18 @@ function handleEnrichUpdate(s) {
     progBar.style.width = Math.min(100, Math.round((done / total) * 100)) + '%';
   }
 
+  // Also update LinkedIn UI if applicable
+  if (el('liEnrichedNum')) el('liEnrichedNum').textContent = done;
+  if (el('liPendingNum')) el('liPendingNum').textContent = total - done;
+
   // Done state
   if (detail && detail.startsWith('Done!')) {
     isEnriching = false;
-    el('btnEnrich').style.display = 'inline-flex';
-    el('btnStopEnrich').style.display = 'none';
+    if (el('btnEnrich')) el('btnEnrich').style.display = 'inline-flex';
+    if (el('btnEnrichLinkedIn')) el('btnEnrichLinkedIn').style.display = 'inline-flex';
+    if (el('btnStopEnrich')) el('btnStopEnrich').style.display = 'none';
     setTimeout(() => { if (bar) bar.style.display = 'none'; }, 4000);
+
     // Reload leads table
     loadLeads().then(() => { renderTableFull(); refreshStats(); });
   }
@@ -945,5 +961,178 @@ async function exportSentLog() {
   const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = 'sent_emails.csv'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// ─── LINKEDIN TAB ────────────────────────────────────────────────────────────
+
+function setupLinkedIn() {
+  const btnStart  = el('btnStartLinkedIn');
+  const btnStop   = el('btnStopLinkedIn');
+  const btnExport = el('btnExportLinkedIn');
+  const btnEnrich = el('btnEnrichLinkedIn');
+  const btnOpenLi = el('btnOpenLinkedIn');
+  const liCheckAll= el('liCheckAll');
+  const btnDelSel = el('btnLiDelSel');
+  const liSearch  = el('liSearch');
+
+  chrome.storage.local.get(['liStatus', 'liLeads'], (data) => {
+    handleLinkedInUpdate(data.liStatus || {});
+    renderLinkedInTable(data.liLeads || []);
+  });
+
+  btnStart?.addEventListener('click', () => {
+    const kw = el('liKeyword').value.trim();
+    const loc = el('liLocation').value.trim();
+    if (!kw && !loc) { alert('Enter a keyword or location.'); return; }
+
+    const limit = parseInt(el('liLimit').value, 10) || 0;
+    const degs = Array.from(document.querySelectorAll('.li-deg:checked')).map(cb => cb.value);
+    const visitProfiles = el('liVisitProfiles').checked;
+
+    let searchUrl = `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(kw)}`;
+    if (degs.length) {
+      searchUrl += `&network=%5B${degs.map(d=>`"${d}"`).join('%2C')}%5D`;
+    }
+    // Location would require complex URN mapping, simplified for demo:
+    if (loc) searchUrl += `&geoUrn=%5B"103644278"%5D`; // example geoUrn for testing
+
+    chrome.runtime.sendMessage({
+      action: 'startLinkedInMain',
+      url: searchUrl,
+      limit: limit,
+      options: { visitProfiles }
+    });
+  });
+
+  btnStop?.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ action: 'stopLinkedInMain' });
+  });
+
+  btnOpenLi?.addEventListener('click', () => {
+    chrome.tabs.create({ url: 'https://www.linkedin.com' });
+    // Clear the error state so the user can search again
+    chrome.storage.local.set({ liStatus: {} });
+  });
+
+  btnEnrich?.addEventListener('click', async () => {
+    const { liLeads } = await chrome.storage.local.get('liLeads');
+    if (!liLeads || !liLeads.length) return alert('No leads to enrich.');
+    const missing = liLeads.filter(l => !l.email || !l.phone).length;
+    if (!missing) return alert('All profiles already have email & phone!');
+    if (!confirm(`Enrich ${missing} LinkedIn profiles with missing data?\n\nThis will search Google & Bing for their contact info.`)) return;
+    
+    // Start enrichment targeting liLeads
+    isEnriching = true;
+    chrome.runtime.sendMessage({ action: 'startEnrich', targetKey: 'liLeads' });
+    btnEnrich.style.display = 'none';
+  });
+
+  btnExport?.addEventListener('click', async () => {
+    const { liLeads } = await chrome.storage.local.get('liLeads');
+    if (!liLeads || !liLeads.length) return alert('No LinkedIn data to export.');
+    exportLinkedIn(liLeads);
+  });
+
+  // Bulk Delete
+  liCheckAll?.addEventListener('change', (e) => {
+    const isChecked = e.target.checked;
+    document.querySelectorAll('.li-row-chk').forEach(cb => cb.checked = isChecked);
+  });
+
+  btnDelSel?.addEventListener('click', async () => {
+    const sel = Array.from(document.querySelectorAll('.li-row-chk:checked')).map(cb => cb.value);
+    if (!sel.length) return alert('Select rows to delete.');
+    if (!confirm(`Delete ${sel.length} selected profiles?`)) return;
+    
+    const { liLeads } = await chrome.storage.local.get('liLeads');
+    const remaining = (liLeads || []).filter(l => !sel.includes(l.id));
+    await chrome.storage.local.set({ liLeads: remaining });
+    if (liCheckAll) liCheckAll.checked = false;
+  });
+
+  liSearch?.addEventListener('input', (e) => {
+    chrome.storage.local.get('liLeads', (d) => {
+      renderLinkedInTable(d.liLeads || [], e.target.value);
+    });
+  });
+}
+
+function handleLinkedInUpdate(s) {
+  const { status, collected, newLeads, message } = s;
+  
+  if (status === 'error_login') {
+    if (el('liLoginWarn')) el('liLoginWarn').style.display = 'block';
+    // Let the config stay visible so they can click search again
+  } else {
+    if (el('liLoginWarn')) el('liLoginWarn').style.display = 'none';
+  }
+
+  if (el('liConfig')) el('liConfig').style.display = 'block';
+
+  if (status === 'running') {
+    if (el('btnStartLinkedIn')) el('btnStartLinkedIn').style.display = 'none';
+    if (el('btnStopLinkedIn'))  el('btnStopLinkedIn').style.display = 'inline-flex';
+    if (el('liStatusRow')) el('liStatusRow').style.display = 'flex';
+  } else {
+    if (el('btnStartLinkedIn')) el('btnStartLinkedIn').style.display = 'inline-flex';
+    if (el('btnStopLinkedIn'))  el('btnStopLinkedIn').style.display = 'none';
+  }
+
+  if (el('liCollectedNum')) el('liCollectedNum').textContent = collected || 0;
+  if (el('liMsg')) el('liMsg').textContent = message || '';
+}
+
+function renderLinkedInTable(leads, filterQuery = '') {
+  const wrap = el('liResultsWrap');
+  const empty = el('liEmpty');
+  if (!wrap || !empty) return;
+
+  if (!leads || !leads.length) {
+    wrap.style.display = 'none';
+    empty.style.display = 'block';
+    return;
+  }
+
+  wrap.style.display = 'block';
+  empty.style.display = 'none';
+
+  let displayLeads = leads;
+  if (filterQuery) {
+    const q = filterQuery.toLowerCase();
+    displayLeads = leads.filter(l => 
+      (l.name||'').toLowerCase().includes(q) || 
+      (l.title||'').toLowerCase().includes(q) || 
+      (l.company||'').toLowerCase().includes(q)
+    );
+  }
+
+  if (el('liResultCount')) el('liResultCount').textContent = `${displayLeads.length} profiles`;
+
+  const tbody = el('liTbody');
+  if (!tbody) return;
+
+  tbody.innerHTML = displayLeads.map(l => `
+    <tr>
+      <td class="tc"><input type="checkbox" class="li-row-chk" value="${l.id}"></td>
+      <td title="${l.name || ''}"><b>${l.name || ''}</b></td>
+      <td title="${l.title || ''}">${l.title || ''}</td>
+      <td title="${l.company || ''}">${l.company || ''}</td>
+      <td title="${l.location || ''}">${l.location || ''}</td>
+      <td>${l.email ? `✓ ${l.email}` : '<span style="color:#6e7681">-</span>'}</td>
+      <td>${l.phone ? `✓ ${l.phone}` : '<span style="color:#6e7681">-</span>'}</td>
+      <td>${l.linkedinUrl ? `<a href="${l.linkedinUrl}" target="_blank">View ↗</a>` : ''}</td>
+    </tr>
+  `).join('');
+}
+
+function exportLinkedIn(leads) {
+  const rows = ['Name,Title,Company,Location,Email,Phone,LinkedIn URL'];
+  leads.forEach(l => {
+    rows.push(`"${(l.name||'').replace(/"/g,'""')}","${(l.title||'').replace(/"/g,'""')}","${(l.company||'').replace(/"/g,'""')}","${(l.location||'').replace(/"/g,'""')}","${l.email||''}","${l.phone||''}","${l.linkedinUrl||''}"`);
+  });
+  const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = 'linkedin_leads.csv'; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
