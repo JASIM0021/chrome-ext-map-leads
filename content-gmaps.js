@@ -213,53 +213,47 @@
   async function processDetailQueue() {
     if (isProcessingDetail || detailQueue.length === 0) return;
     isProcessingDetail = true;
-
-    // Save the search URL — this is our lifeline to get back
     savedSearchUrl = location.href;
 
-    // Make sure we're on search results before starting
-    if (!location.href.includes('/search/')) {
-      await navigateToUrl(savedSearchUrl);
-    }
+    // try-finally guarantees isProcessingDetail is always reset, even on
+    // unexpected errors — without this, any thrown error freezes the extension.
+    try {
+      while (detailQueue.length > 0 && monitoring) {
+        const lead = detailQueue.shift();
 
-    while (detailQueue.length > 0 && monitoring) {
-      const lead = detailQueue.shift();
+        updateBadge(collected, collected + detailQueue.length + 1,
+          `Extracting: ${lead.name.slice(0, 25)}...`);
 
-      updateBadge(collected, collected + detailQueue.length + 1,
-        `Extracting: ${lead.name.slice(0, 25)}...`);
+        try {
+          const detailData = await extractFromDetailPanel(lead);
+          Object.assign(lead, detailData);
+        } catch (err) {
+          console.warn('[GMaps] Detail extraction failed for', lead.name, err.message);
+          await goBackToResults();
+        }
 
-      try {
-        const detailData = await extractFromDetailPanel(lead);
-        Object.assign(lead, detailData);
-      } catch (err) {
-        console.warn('[GMaps] Detail extraction failed for', lead.name, err.message);
-        await goBackToResults();
+        delete lead._cid;
+        delete lead._detailHref;
+        collected++;
+
+        sendProgress(collected, collected + detailQueue.length, [lead], 'running',
+          `${collected} extracted — ${detailQueue.length} in queue`);
+
+        if (detailQueue.length > 0 && monitoring) {
+          const panelBack = await waitForPanel(6000);
+          if (panelBack) attachObserver(panelBack);
+          await sleep(300);
+        }
       }
-
-      // Clean up internal properties
-      delete lead._cid;
-      delete lead._detailHref;
-
-      collected++;
-
-      sendProgress(collected, collected + detailQueue.length, [lead], 'running',
-        `${collected} extracted — ${detailQueue.length} in queue`);
-
-      // Wait for the results panel to reappear before processing next item.
-      // Google Maps replaces DOM after back-navigation, which kills the observer
-      // — re-attaching here keeps scraping alive.
-      if (detailQueue.length > 0 && monitoring) {
-        const panelBack = await waitForPanel(6000);
-        if (panelBack) attachObserver(panelBack);
-        await sleep(300);
-      }
+    } catch (err) {
+      console.error('[GMaps] processDetailQueue crashed:', err.message);
+    } finally {
+      isProcessingDetail = false;
+      // Sync lastUrl so watchUrl doesn't treat the current URL as a new search
+      lastUrl = location.href;
+      const finalPanel = findResultsPanel();
+      if (finalPanel) attachObserver(finalPanel);
     }
-
-    isProcessingDetail = false;
-
-    // Re-attach observer after queue finishes — DOM may have been replaced
-    const finalPanel = findResultsPanel();
-    if (finalPanel) attachObserver(finalPanel);
   }
 
   async function extractFromDetailPanel(lead) {
@@ -398,10 +392,11 @@
 
   // ─── Back navigation: click UI Back button then wait for cards ───────────
   async function goBackToResults() {
-    // Method 1: Click the Maps UI Back/Close button (true SPA navigation, no reload)
+    // Method 1: Click the Maps-specific Back button.
+    // IMPORTANT: Never click "Close" — that dismisses the whole search and returns
+    // to the Maps home screen instead of the search results list.
     const backBtn = document.querySelector(
-      'button[aria-label="Back"], button[aria-label="Close"], ' +
-      'button[aria-label="Back to results"], button[jsaction*="back"]'
+      'button[aria-label="Back"], button[aria-label="Back to results"]'
     );
     if (backBtn) {
       backBtn.click();
@@ -409,9 +404,12 @@
       if (ok) return;
     }
 
-    // Method 2: Browser history back
-    window.history.back();
-    await waitForCards(5000);
+    // Method 2: SPA history back — Google Maps uses pushState, so this fires
+    // a popstate event and re-renders the search results in-place.
+    // DO NOT use location.href — that does a full page reload which kills
+    // this content script and stops the extraction entirely.
+    history.back();
+    await waitForCards(8000);
   }
 
   // ─── Wait until result cards appear in the DOM ─────────────────────────────
@@ -427,32 +425,6 @@
     });
   }
 
-  async function forceBackToSearch() {
-    if (!savedSearchUrl || location.href.includes('/search/')) return;
-    location.href = savedSearchUrl;
-    await waitForSearchReady(10000);
-    await sleep(800);
-  }
-
-  function waitForSearchReady(timeout) {
-    return new Promise(resolve => {
-      const start = Date.now();
-      const check = () => {
-        const onSearch = location.href.includes('/search/');
-        const hasCards = document.querySelectorAll('a.hfpxzc').length > 0;
-        if (onSearch && hasCards) { resolve(true); return; }
-        if (Date.now() - start > timeout) { resolve(false); return; }
-        setTimeout(check, 400);
-      };
-      setTimeout(check, 500);
-    });
-  }
-
-  async function navigateToUrl(url) {
-    location.href = url;
-    await waitForSearchReady(10000);
-    await sleep(800);
-  }
 
   // ─── Auto-scroll the results list ─────────────────────────────────────────
   function autoScrollList(panel) {
