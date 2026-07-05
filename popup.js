@@ -42,6 +42,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupCampaign();
   setupProgressWindow();
   setupLinkedIn();
+  setupNexBotix();
+  setupCampaignTypeToggle();
   renderTableFull();
   refreshStats();
   checkForMapsTabs();
@@ -54,7 +56,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       allLeads      = changes.leads.newValue || [];
       filteredLeads = applyFilter(allLeads, getFilterQuery());
       const newOnes = allLeads.slice(prev);
-      if (newOnes.length > 0) { appendRows(newOnes); refreshStats(); }
+      if (newOnes.length > 0) { appendRows(newOnes); refreshStats(); nbSendLeads(newOnes); }
       else { renderTableFull(); refreshStats(); } // re-render on enrich updates
     }
     if (changes.scrapeStatus) {
@@ -882,16 +884,29 @@ async function testEmail() {
 }
 
 async function startCampaign() {
-  await saveCampConfig();
   const recipients = allLeads.filter(l => l.email);
   if (!recipients.length) { alert('No leads with email addresses.'); return; }
   const subject = el('campSubject')?.value;
-  const body = el('campBody')?.value;
+  const body    = el('campBody')?.value;
   if (!subject || !body) { alert('Please enter subject and body.'); return; }
   const delay = parseInt(el('campDelay')?.value) || 5000;
-  const skipSent = el('campSkipSent')?.checked;
-  if (!confirm(`Send to ${recipients.length} recipients?\n\nDelay: ${delay/1000}s between emails.`)) return;
 
+  // Use NexBotix API if connected (no SMTP setup needed)
+  if (nbApiKey) {
+    if (!confirm(`Send email campaign to ${recipients.length} recipients via NexBotix?\n\nDelay: ${delay / 1000}s between batches.`)) return;
+    setCampRunUI(true);
+    await nbSendEmailCampaign(
+      recipients.map(l => ({ email: l.email, name: l.name || '', phone: l.phone || '', address: l.address || '' })),
+      subject, body, delay
+    );
+    setCampRunUI(false);
+    return;
+  }
+
+  // Fallback: legacy SMTP via background.js
+  await saveCampConfig();
+  const skipSent = el('campSkipSent')?.checked;
+  if (!confirm(`Send to ${recipients.length} recipients?\n\nDelay: ${delay / 1000}s between emails.`)) return;
   setCampRunUI(true);
   chrome.runtime.sendMessage({
     action: 'startCampaign',
@@ -1135,4 +1150,241 @@ function exportLinkedIn(leads) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
   a.download = 'linkedin_leads.csv'; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
+// \u2500\u2500 NexBotix Integration \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+// \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
+
+let nbApiKey    = '';
+let nbServerUrl = 'https://nexbotix.todayintech.in';
+let nbConnected = false;
+
+async function setupNexBotix() {
+  const data = await chrome.storage.local.get(['nb_api_key', 'nb_server_url']);
+  nbApiKey    = data.nb_api_key    || '';
+  nbServerUrl = data.nb_server_url || 'https://nexbotix.todayintech.in';
+
+  if (el('nbApiKeyInput'))    el('nbApiKeyInput').value    = nbApiKey;
+  if (el('nbServerUrlInput')) el('nbServerUrlInput').value = nbServerUrl;
+
+  el('btnNbSave')?.addEventListener('click', async () => {
+    nbApiKey    = (el('nbApiKeyInput')?.value    || '').trim();
+    nbServerUrl = (el('nbServerUrlInput')?.value || '').trim() || 'https://nexbotix.todayintech.in';
+    await chrome.storage.local.set({ nb_api_key: nbApiKey, nb_server_url: nbServerUrl });
+    nbFetchStats();
+  });
+
+  el('btnNbRefresh')?.addEventListener('click', () => nbFetchStats());
+
+  if (nbApiKey) nbFetchStats();
+  else nbRenderStatus(false);
+
+  updateCampNbBanner();
+}
+
+async function nbFetchStats() {
+  if (!nbApiKey) { nbRenderStatus(false); return; }
+  try {
+    const res = await fetch(`${nbServerUrl}/api/v1/leads/stats`, {
+      headers: { 'X-API-Key': nbApiKey }
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const json = await res.json();
+    if (json.success && json.data) {
+      nbConnected = true;
+      nbRenderStatus(true);
+      nbRenderStats(json.data);
+      await chrome.storage.local.set({ nb_stats: json.data });
+    } else {
+      nbConnected = false;
+      nbRenderStatus(false);
+    }
+  } catch {
+    nbConnected = false;
+    nbRenderStatus(false);
+  }
+  updateCampNbBanner();
+}
+
+function nbRenderStatus(connected) {
+  const dot   = el('nbStatusDot');
+  const icon  = el('nbConnIcon');
+  const title = el('nbConnTitle');
+  const sub   = el('nbConnSub');
+  const banner = el('nbConnBanner');
+
+  if (dot) dot.style.background = connected ? '#22c55e' : '#ef4444';
+  if (banner) banner.style.background = connected ? 'rgba(16,185,129,.1)' : 'rgba(239,68,68,.1)';
+  if (banner) banner.style.borderColor = connected ? 'rgba(16,185,129,.3)' : 'rgba(239,68,68,.3)';
+  if (icon)   icon.textContent  = connected ? '\uD83D\uDFE2' : '\uD83D\uDD34';
+  if (title)  title.textContent = connected ? 'Connected to NexBotix' : 'Not Connected';
+  if (sub)    sub.textContent   = connected ? `Sending to ${nbServerUrl}` : 'Enter your API key below to connect';
+}
+
+function nbRenderStats(stats) {
+  const usage   = el('nbUsageSection');
+  const label   = el('nbUsageLabel');
+  const bar     = el('nbUsageBar');
+  const total   = el('nbTotalCount');
+  const limLabel = el('nbTotalLimitLabel');
+
+  if (!usage) return;
+  usage.style.display = 'block';
+
+  const pct = stats.dailyLimit > 0 ? Math.min(100, Math.round(stats.todayCount / stats.dailyLimit * 100)) : 0;
+  if (label)    label.textContent    = `${stats.todayCount} / ${stats.dailyLimit}`;
+  if (bar)      bar.style.width      = pct + '%';
+  if (bar)      bar.style.background = pct >= 90 ? 'linear-gradient(90deg,#ef4444,#f97316)' : 'linear-gradient(90deg,#7c3aed,#a855f7)';
+  if (total)    total.textContent    = stats.totalCount;
+  if (limLabel) limLabel.textContent = stats.totalLimit === -1 ? 'Unlimited (Pro)' : `Limit: ${stats.totalLimit}`;
+}
+
+// Called when new leads arrive from scraping \u2014 pushes batch to NexBotix
+async function nbSendLeads(newLeads) {
+  if (!nbApiKey || !newLeads || newLeads.length === 0) return;
+  try {
+    const items = newLeads.map(l => ({
+      name:     l.name     || '',
+      phone:    l.phone    || '',
+      address:  l.address  || '',
+      website:  l.website  || '',
+      category: l.category || '',
+      rating:   String(l.rating   || ''),
+      reviews:  String(l.reviews  || ''),
+      email:    l.email    || '',
+      keyword:  l.keyword  || '',
+      platform: l.platform || 'bing',
+    }));
+    const res = await fetch(`${nbServerUrl}/api/leads/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': nbApiKey },
+      body: JSON.stringify({ leads: items })
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.data) nbRenderStats(json.data);
+    }
+  } catch { /* silent \u2014 don't block the UI */ }
+}
+
+// \u2500\u2500 NexBotix Email Campaign \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+
+async function nbSendEmailCampaign(contacts, subject, bodyHtml, delayMs) {
+  const total = contacts.length;
+  let sent = 0, failed = 0;
+
+  for (let i = 0; i < contacts.length; i += 50) {
+    const batch = contacts.slice(i, i + 50);
+    try {
+      await fetch(`${nbServerUrl}/api/v1/email/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': nbApiKey },
+        body: JSON.stringify({
+          contacts: batch.map(c => ({ email: c.email, name: c.name || '' })),
+          message: { subject, bodyHtml }
+        })
+      }).then(r => r.json()).then(j => { sent += j.sent || 0; failed += j.failed || 0; });
+    } catch { failed += batch.length; }
+
+    // Update campaign progress
+    const pending = total - sent - failed;
+    chrome.storage.local.set({ campStatus: { sent, failed, pending, status: pending > 0 ? 'running' : 'done' } });
+
+    if (i + 50 < contacts.length) await sleep(delayMs);
+  }
+
+  chrome.storage.local.set({ campStatus: { sent, failed, pending: 0, status: 'done' } });
+}
+
+// \u2500\u2500 NexBotix WhatsApp Campaign \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+
+let waRunning = false;
+
+function setupCampaignTypeToggle() {
+  el('btnCampEmail')?.addEventListener('click', () => {
+    el('campEmailSection').style.display = 'block';
+    el('campWaSection').style.display    = 'none';
+    el('btnCampEmail').classList.add('active');
+    el('btnCampWhatsApp').classList.remove('active');
+    updateRecipientCount();
+  });
+
+  el('btnCampWhatsApp')?.addEventListener('click', () => {
+    el('campEmailSection').style.display = 'none';
+    el('campWaSection').style.display    = 'block';
+    el('btnCampEmail').classList.remove('active');
+    el('btnCampWhatsApp').classList.add('active');
+    updateWaRecipientCount();
+  });
+
+  el('btnStartWaCamp')?.addEventListener('click', startWhatsAppCampaign);
+  el('btnStopWaCamp')?.addEventListener('click',  () => { waRunning = false; });
+}
+
+function updateWaRecipientCount() {
+  const count = allLeads.filter(l => l.phone).length;
+  if (el('waRecipientInfo')) el('waRecipientInfo').textContent = `${count} leads with phone`;
+}
+
+async function startWhatsAppCampaign() {
+  if (!nbApiKey) { alert('Please connect NexBotix first (NexBotix tab \u2192 Save & Connect).'); return; }
+  const message = el('waMsg')?.value?.trim();
+  if (!message) { alert('Please enter a message.'); return; }
+  const contacts = allLeads.filter(l => l.phone);
+  if (!contacts.length) { alert('No leads with phone numbers.'); return; }
+  const delayMs = parseInt(el('waCampDelay')?.value) || 5000;
+  if (!confirm(`Send WhatsApp message to ${contacts.length} contacts?\n\nDelay: ${delayMs / 1000}s between sends.`)) return;
+
+  waRunning = true;
+  el('btnStartWaCamp').style.display = 'none';
+  el('btnStopWaCamp').style.display  = 'inline-flex';
+  el('waCampProgress').style.display = 'block';
+
+  let sent = 0, failed = 0;
+  const total = contacts.length;
+
+  for (let i = 0; i < contacts.length; i += 50) {
+    if (!waRunning) break;
+    const batch = contacts.slice(i, i + 50);
+
+    try {
+      const res = await fetch(`${nbServerUrl}/api/v1/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': nbApiKey },
+        body: JSON.stringify({
+          contacts: batch.map(c => ({ phone: c.phone, name: c.name || '' })),
+          message:  { text: message.replace(/\{\{name\}\}/gi, '{name}').replace(/\{\{phone\}\}/gi, '{phone}').replace(/\{\{address\}\}/gi, '{address}') }
+        })
+      });
+      const j = await res.json();
+      sent   += j.sent   || 0;
+      failed += j.failed || 0;
+    } catch { failed += batch.length; }
+
+    const pending = total - sent - failed;
+    if (el('waSent'))    el('waSent').textContent    = sent;
+    if (el('waFailed'))  el('waFailed').textContent  = failed;
+    if (el('waPending')) el('waPending').textContent = pending;
+    const pct = Math.round((sent + failed) / total * 100);
+    if (el('waBar'))     el('waBar').style.width     = pct + '%';
+    if (el('waCurrent')) el('waCurrent').textContent = `Processing batch ${Math.floor(i / 50) + 1}\u2026`;
+
+    if (i + 50 < contacts.length) await sleep(delayMs);
+  }
+
+  if (el('waCurrent')) el('waCurrent').textContent = waRunning ? `Done \u2014 ${sent} sent, ${failed} failed` : 'Stopped.';
+  el('btnStartWaCamp').style.display = 'inline-flex';
+  el('btnStopWaCamp').style.display  = 'none';
+  waRunning = false;
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function updateCampNbBanner() {
+  const warn  = el('campNbWarn');
+  const conn  = el('campNbConnected');
+  if (!warn || !conn) return;
+  warn.style.display = nbConnected ? 'none'  : 'block';
+  conn.style.display = nbConnected ? 'block' : 'none';
 }
