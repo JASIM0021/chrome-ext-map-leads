@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Maps Leads Extractor - Bing & Google Maps Scraper",
+  "name": "NexbotX Leads Generator",
   "version": "2.0.0",
   "description": "Automatically explore Bing Maps & Google Maps, extract business leads with live progress, and export to CSV/Excel.",
   "permissions": [

@@ -273,13 +273,33 @@ function setupSearch() {
   el('btnClear')      ?.addEventListener('click', clearAllData);
 }
 
+function requireNbApiKey() {
+  if (nbApiKey && nbServerUrl) return true;
+  const msg = !nbServerUrl
+    ? '⚠️ Enter your NexBotix Server URL first (NexBotix tab).'
+    : '⚠️ Connect your NexBotix API key first (NexBotix tab).';
+  showStaticStatus('error', msg);
+  // Switch to NexBotix tab so user sees the setup
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  const nbBtn  = el('tabNexBotix');
+  const nbPane = el('tab-nextbotix');
+  if (nbBtn)  nbBtn.classList.add('active');
+  if (nbPane) nbPane.classList.add('active');
+  const focusEl = !nbServerUrl ? el('nbServerUrlInput') : el('nbApiKeyInput');
+  if (focusEl) focusEl.focus();
+  return false;
+}
+
 function startKeywordExtraction() {
+  if (!requireNbApiKey()) return;
   const raw = el('keywordsInput')?.value.trim() || '';
   if (!raw) { showStaticStatus('error', 'Enter at least one keyword.'); return; }
   beginScrape(raw.split('\n').map(k => k.trim()).filter(Boolean));
 }
 
 function startMonitorMode() {
+  if (!requireNbApiKey()) return;
   // Empty keywords array = use/find existing Maps tab, don't navigate
   beginScrape([]);
 }
@@ -794,10 +814,10 @@ function setupCampaign() {
 }
 
 function updateMethodUI() {
-  el('btnMethodGmail').classList.toggle('active', campMethod === 'gmail');
-  el('btnMethodSMTP').classList.toggle('active', campMethod === 'smtp');
-  el('gmailConfig').style.display = campMethod === 'gmail' ? 'block' : 'none';
-  el('smtpConfig').style.display  = campMethod === 'smtp'  ? 'block' : 'none';
+  el('btnMethodGmail')?.classList.toggle('active', campMethod === 'gmail');
+  el('btnMethodSMTP')?.classList.toggle('active', campMethod === 'smtp');
+  const gc = el('gmailConfig'); if (gc) gc.style.display = campMethod === 'gmail' ? 'block' : 'none';
+  const sc = el('smtpConfig');  if (sc) sc.style.display = campMethod === 'smtp'  ? 'block' : 'none';
 }
 
 async function saveCampConfig() {
@@ -875,7 +895,7 @@ async function testEmail() {
   const to = prompt('Enter test email address:');
   if (!to) return;
   const subject = el('campSubject')?.value || 'Test Email';
-  const body = el('campBody')?.value || 'This is a test email from Maps Leads Extractor.';
+  const body = el('campBody')?.value || 'This is a test email from NexbotX Leads Generator.';
   showStaticStatus('running', 'Sending test email...');
   chrome.runtime.sendMessage({ action: 'sendTestEmail', to, subject, body }, r => {
     if (r && r.ok) showStaticStatus('done', 'Test email sent successfully!');
@@ -997,6 +1017,7 @@ function setupLinkedIn() {
   });
 
   btnStart?.addEventListener('click', () => {
+    if (!requireNbApiKey()) return;
     const kw = el('liKeyword').value.trim();
     const loc = el('liLocation').value.trim();
     if (!kw && !loc) { alert('Enter a keyword or location.'); return; }
@@ -1157,20 +1178,20 @@ function exportLinkedIn(leads) {
 // \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 
 let nbApiKey    = '';
-let nbServerUrl = 'https://nexbotix.todayintech.in';
+let nbServerUrl = '';
 let nbConnected = false;
 
 async function setupNexBotix() {
   const data = await chrome.storage.local.get(['nb_api_key', 'nb_server_url']);
   nbApiKey    = data.nb_api_key    || '';
-  nbServerUrl = data.nb_server_url || 'https://nexbotix.todayintech.in';
+  nbServerUrl = data.nb_server_url || '';
 
   if (el('nbApiKeyInput'))    el('nbApiKeyInput').value    = nbApiKey;
   if (el('nbServerUrlInput')) el('nbServerUrlInput').value = nbServerUrl;
 
   el('btnNbSave')?.addEventListener('click', async () => {
     nbApiKey    = (el('nbApiKeyInput')?.value    || '').trim();
-    nbServerUrl = (el('nbServerUrlInput')?.value || '').trim() || 'https://nexbotix.todayintech.in';
+    nbServerUrl = (el('nbServerUrlInput')?.value || '').trim();
     await chrome.storage.local.set({ nb_api_key: nbApiKey, nb_server_url: nbServerUrl });
     nbFetchStats();
   });

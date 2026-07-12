@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Maps Leads Extractor</title>
+  <title>NexbotX Leads Generator</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -11,14 +11,10 @@
   <header class="header">
     <div class="header-left">
       <div class="logo-wrap">
-        <svg width="30" height="30" viewBox="0 0 30 30" fill="none">
-          <rect width="30" height="30" rx="7" fill="url(#hg)"/>
-          <path d="M15 5C11.13 5 8 8.13 8 12c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z" fill="white"/>
-          <defs><linearGradient id="hg" x1="0" y1="0" x2="30" y2="30"><stop offset="0%" stop-color="#00b4d8"/><stop offset="100%" stop-color="#0077b6"/></linearGradient></defs>
-        </svg>
+        <img src="icons/icon48.png" width="30" height="30" alt="Logo" style="border-radius: 6px;">
       </div>
       <div>
-        <h1 class="app-title">Maps Leads Extractor</h1>
+        <h1 class="app-title">NexbotX Leads Generator</h1>
         <span class="app-sub" id="platformLabel">Bing & Google Maps</span>
       </div>
     </div>
@@ -587,10 +583,11 @@
       <div style="font-size:10px;color:var(--muted);margin-top:4px;">Generate from <strong>NexBotix Dashboard → Developer → API Keys</strong></div>
     </div>
 
-    <!-- Server URL (advanced) -->
+    <!-- Server URL -->
     <div class="field">
-      <label class="field-label">Server URL <span class="field-hint">Advanced — leave default</span></label>
-      <input type="text" id="nbServerUrlInput" class="input" value="https://nexbotix.todayintech.in">
+      <label class="field-label">Server URL</label>
+      <input type="text" id="nbServerUrlInput" class="input" placeholder="https://your-nexbotix-app-url.com">
+      <div style="font-size:10px;color:var(--muted);margin-top:4px;">Copy from <strong>NexBotix → Leads Manager → Extension Setup → Step 4</strong></div>
     </div>
 
     <div class="btn-row" style="margin-bottom:14px;">

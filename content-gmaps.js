@@ -674,7 +674,7 @@
       "></div>
       <div style="flex:1; min-width:0; overflow:hidden;">
         <div style="font-size:9px; color:#ea4335; font-weight:700; text-transform:uppercase; letter-spacing:0.8px; line-height:1; margin-bottom:3px;">
-          Maps Leads Extractor
+          NexbotX Leads Generator
         </div>
         <div style="display:flex; align-items:baseline; gap:3px; line-height:1;">
           <span id="__mle_num__" style="font-size:22px; font-weight:800; color:#ffffff; line-height:1; transition:all 0.15s;">0</span>
