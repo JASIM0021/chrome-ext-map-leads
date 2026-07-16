@@ -9,6 +9,7 @@ let sortCol       = null;
 let sortAsc       = true;
 let rowCount      = 0;
 let selectedPlatform = 'bing'; // 'bing' or 'gmaps'
+let selectedLeadIds  = new Set();
 
 // ─── Tiny helper: safe getElementById ─────────────────────────────────────────
 function el(id) { return document.getElementById(id); }
@@ -47,17 +48,44 @@ document.addEventListener('DOMContentLoaded', async () => {
   renderTableFull();
   refreshStats();
   checkForMapsTabs();
+  await restoreInputStates();
+
+  // Load saved sessions
+  const sessData = await chrome.storage.local.get(['sessions']);
+  renderSessions(sessData.sessions || {});
 
   // Live storage listener
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     if (changes.leads) {
+      const oldVal = changes.leads.oldValue || [];
+      const newVal = changes.leads.newValue || [];
       const prev = allLeads.length;
-      allLeads      = changes.leads.newValue || [];
+      allLeads      = newVal;
       filteredLeads = applyFilter(allLeads, getFilterQuery());
       const newOnes = allLeads.slice(prev);
-      if (newOnes.length > 0) { appendRows(newOnes); refreshStats(); nbSendLeads(newOnes); }
-      else { renderTableFull(); refreshStats(); } // re-render on enrich updates
+      if (newOnes.length > 0) {
+        appendRows(newOnes);
+        refreshStats();
+        nbSendLeads(newOnes);
+      } else {
+        renderTableFull();
+        refreshStats();
+        // Sync modified/enriched leads to NexBotix
+        const modified = [];
+        newVal.forEach((l, idx) => {
+          const oldL = oldVal[idx];
+          if (oldL && (l.email !== oldL.email || l.phone !== oldL.phone || l.website !== oldL.website)) {
+            modified.push(l);
+          }
+        });
+        if (modified.length > 0) {
+          nbSendLeads(modified);
+        }
+      }
+    }
+    if (changes.sessions) {
+      renderSessions(changes.sessions.newValue || {});
     }
     if (changes.scrapeStatus) {
       handleStatusUpdate(changes.scrapeStatus.newValue || {});
@@ -201,27 +229,8 @@ async function saveLeads() { await chrome.storage.local.set({ leads: allLeads })
 
 // ─── Status updates ───────────────────────────────────────────────────────────
 function handleStatusUpdate(s) {
-  const { type, message, kCollected, kTotal, totalLeads } = s;
-  if (type === 'running' || type === 'loading') {
-    showLiveBar(true);
-    setLiveBar(message || '', kCollected || 0, kTotal || 0, totalLeads || allLeads.length);
-    setRunningUI(true);
-  } else {
-    showLiveBar(false);
-    showStaticStatus(type, message);
-    if (['done', 'stopped', 'idle', 'error'].includes(type)) {
-      isRunning = false;
-      setRunningUI(false);
-    }
-  }
-}
-
-// ─── Live bar ─────────────────────────────────────────────────────────────────
-function showLiveBar(show) {
-  const lb  = el('liveBar');
-  const sb  = el('statusBar');
-  if (lb) lb.style.display = show ? 'block' : 'none';
-  if (sb) sb.style.display = show ? 'none'  : 'flex';
+  const { type, message } = s;
+  showStaticStatus(type, message);
 }
 
 function showStaticStatus(type, message) {
@@ -233,34 +242,148 @@ function showStaticStatus(type, message) {
   if (text) text.textContent  = message || '';
 }
 
-function setLiveBar(msg, collected, total, totalAll) {
-  const kw = msg.match(/^"(.+?)"/) || msg.match(/Searching "(.+?)"/);
-  const kwEl = el('liveKeyword');
-  if (kwEl) kwEl.textContent = kw ? `Searching: "${kw[1]}"` : (msg || 'Scanning...');
-  animateCount(el('liveCollected'), collected);
-  const totEl = el('liveTotal');     if (totEl) totEl.textContent     = total   || '?';
-  const allEl = el('liveTotalAll');  if (allEl) allEl.textContent     = `${totalAll || allLeads.length} total`;
-  const pct   = total > 0 ? Math.min(99, Math.round((collected / total) * 100)) : 0;
-  const pb    = el('liveProgressBar'); if (pb) pb.style.width         = `${pct}%`;
-}
-
-function animateCount(domEl, to) {
-  if (!domEl || domEl.textContent === String(to)) return;
-  domEl.classList.remove('bump'); void domEl.offsetWidth;
-  domEl.classList.add('bump');
-  domEl.textContent = to;
-}
-
 // ─── Tabs ─────────────────────────────────────────────────────────────────────
 function setupTabs() {
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-      btn.classList.add('active');
-      const pane = el(`tab-${btn.dataset.tab}`);
-      if (pane) pane.classList.add('active');
-      if (btn.dataset.tab === 'export') updateExportStats();
+      const activeTab = btn.dataset.tab;
+      switchTab(activeTab);
+      chrome.storage.local.set({ activeTab });
+    });
+  });
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
+  const pane = el(`tab-${tabName}`);
+  if (btn) btn.classList.add('active');
+  if (pane) pane.classList.add('active');
+  if (tabName === 'export') updateExportStats();
+}
+
+// ─── Inputs State Preservation ───────────────────────────────────────────────
+async function restoreInputStates() {
+  // Active Tab
+  const savedTab = await chrome.storage.local.get(['activeTab']);
+  if (savedTab.activeTab) {
+    switchTab(savedTab.activeTab);
+  }
+
+  // Keywords Input
+  const keywordsInp = el('keywordsInput');
+  if (keywordsInp) {
+    const saved = await chrome.storage.local.get(['savedKeywords']);
+    if (saved.savedKeywords) keywordsInp.value = saved.savedKeywords;
+    keywordsInp.addEventListener('input', () => {
+      chrome.storage.local.set({ savedKeywords: keywordsInp.value });
+    });
+  }
+
+  // Search Delay
+  const delaySelect = el('searchDelay');
+  if (delaySelect) {
+    const saved = await chrome.storage.local.get(['savedSearchDelay']);
+    if (saved.savedSearchDelay) delaySelect.value = saved.savedSearchDelay;
+    delaySelect.addEventListener('change', () => {
+      chrome.storage.local.set({ savedSearchDelay: delaySelect.value });
+    });
+  }
+
+  // Checkboxes
+  const checkboxes = ['exAddress', 'exPhone', 'exWebsite', 'exRating', 'exCategory', 'exEmail', 'exHours'];
+  for (const id of checkboxes) {
+    const cb = el(id);
+    if (cb) {
+      const saved = await chrome.storage.local.get([id]);
+      if (saved[id] !== undefined) cb.checked = saved[id];
+      cb.addEventListener('change', () => {
+        chrome.storage.local.set({ [id]: cb.checked });
+      });
+    }
+  }
+}
+
+// ─── Render Sessions list and cards ──────────────────────────────────────────
+function renderSessions(sessionsMap) {
+  const container = el('sessionsContainer');
+  const list = el('sessionsList');
+  const countBadge = el('sessionsCountBadge');
+  
+  if (!container || !list) return;
+
+  const sessionEntries = Object.values(sessionsMap || {}).sort((a, b) => b.timestamp - a.timestamp);
+  
+  if (sessionEntries.length === 0) {
+    container.style.display = 'none';
+    setRunningUI(false);
+    return;
+  }
+
+  container.style.display = 'block';
+  
+  const activeSessions = sessionEntries.filter(s => s.isRunning);
+  countBadge.textContent = activeSessions.length;
+  setRunningUI(activeSessions.length > 0);
+
+  list.innerHTML = sessionEntries.map(session => {
+    const platformLabel = session.platform === 'gmaps' ? 'G' : 'B';
+    const platformColor = session.platform === 'gmaps' ? '#ea4335' : '#00b4d8';
+    const platformBg = session.platform === 'gmaps' ? 'rgba(234,67,53,.15)' : 'rgba(0,180,216,.15)';
+    const progress = session.progress || 0;
+    
+    return `
+      <div class="session-card" style="background:rgba(255,255,255,.03); border:1px solid rgba(255,255,255,.05); border-radius:6px; padding:8px 10px; display:flex; flex-direction:column; gap:4px; position:relative; margin-bottom:4px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span style="font-size:10px; font-weight:700; padding:1px 4px; border-radius:3px; background: ${platformBg}; color: ${platformColor};">
+              ${platformLabel}
+            </span>
+            <span style="font-size:11px; font-weight:600; color:#e6edf3; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:180px;" title="${session.keywords.join(', ')}">
+              ${session.keywords[session.currentKeywordIdx] || 'Monitor Mode'}
+            </span>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px;">
+            <span style="font-size:10px; color:#8b949e;">
+              ${session.collected} leads
+            </span>
+            ${session.isRunning ? `
+              <button class="btn-stop-session" data-id="${session.id}" style="background:none; border:none; color:#f85149; cursor:pointer; font-size:11px; padding:0; display:flex; align-items:center; line-height:1;" title="Stop session">⏹</button>
+            ` : `
+              <button class="btn-remove-session" data-id="${session.id}" style="background:none; border:none; color:#8b949e; cursor:pointer; font-size:11px; padding:0; display:flex; align-items:center; line-height:1;" title="Remove card">✕</button>
+            `}
+          </div>
+        </div>
+        
+        <div style="font-size:9px; color:#8b949e; display:flex; justify-content:space-between;">
+          <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:280px;">${session.message}</span>
+          <span>${progress}%</span>
+        </div>
+
+        <div style="width:100%; height:3px; background:rgba(255,255,255,.07); border-radius:2px; overflow:hidden;">
+          <div style="width:${progress}%; height:100%; background: ${platformColor}; transition: width 0.3s ease;"></div>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  // Add click handlers
+  list.querySelectorAll('.btn-stop-session').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      const id = btn.getAttribute('data-id');
+      chrome.runtime.sendMessage({ action: 'stopSession', sessionId: id });
+    });
+  });
+
+  list.querySelectorAll('.btn-remove-session').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      const id = btn.getAttribute('data-id');
+      const data = await chrome.storage.local.get(['sessions']);
+      const currentSessions = data.sessions || {};
+      delete currentSessions[id];
+      await chrome.storage.local.set({ sessions: currentSessions });
+      renderSessions(currentSessions);
     });
   });
 }
@@ -308,13 +431,7 @@ function beginScrape(keywords) {
   const limit   = 0; // Always unlimited — user manually stops
   const delay   = parseInt(el('searchDelay')?.value)  || 2000;
   const options = getExtractOptions();
-  isRunning = true;
-  setRunningUI(true);
-  showLiveBar(true);
-  const platformName = selectedPlatform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
-  setLiveBar(keywords.length === 0
-    ? `Monitoring ${platformName} — drag the map to extract more...`
-    : 'Starting...', 0, 0, allLeads.length);
+
   chrome.runtime.sendMessage({
     action: 'scrape',
     keywords,
@@ -326,16 +443,15 @@ function beginScrape(keywords) {
 }
 
 function stopExtraction() {
-  isRunning = false;
-  setRunningUI(false);
   chrome.runtime.sendMessage({ action: 'stop' });
-  showLiveBar(false);
-  showStaticStatus('idle', 'Stopped.');
+  showStaticStatus('idle', 'Stopped all active sessions.');
 }
 
 function clearAllData() {
   if (!confirm('Clear all extracted leads? This cannot be undone.')) return;
   allLeads = []; filteredLeads = []; rowCount = 0;
+  selectedLeadIds.clear();
+  const ca = el('checkAll'); if (ca) ca.checked = false;
   saveLeads(); renderTableFull(); refreshStats();
   showStaticStatus('idle', 'Data cleared.');
 }
@@ -354,16 +470,8 @@ function getExtractOptions() {
 }
 
 function setRunningUI(running) {
-  const start   = el('btnStart');
-  const stop    = el('btnStop');
-  const monCard = el('btnMonitorCard');
-  const platSel = el('platformSelector');
-  if (start)   start.style.display   = running ? 'none' : 'flex';
-  if (stop)    stop.style.display    = running ? 'flex' : 'none';
-  if (monCard) monCard.style.display = running ? 'none' : 'flex';
-  // Disable platform switching while running
-  if (platSel) platSel.style.pointerEvents = running ? 'none' : 'auto';
-  if (platSel) platSel.style.opacity       = running ? '0.5'  : '1';
+  const stop = el('btnStop');
+  if (stop) stop.style.display = running ? 'inline-flex' : 'none';
 }
 
 // ─── Results ──────────────────────────────────────────────────────────────────
@@ -373,17 +481,43 @@ function setupResults() {
     renderTableFull();
   });
   el('checkAll')?.addEventListener('change', e => {
-    document.querySelectorAll('.row-ck').forEach(cb => cb.checked = e.target.checked);
+    const checked = e.target.checked;
+    document.querySelectorAll('.row-ck').forEach(cb => {
+      cb.checked = checked;
+      const id = cb.dataset.id;
+      if (id) {
+        if (checked) selectedLeadIds.add(id);
+        else selectedLeadIds.delete(id);
+      }
+    });
   });
   el('btnSelAll')?.addEventListener('click', () => {
-    document.querySelectorAll('.row-ck').forEach(cb => cb.checked = true);
+    document.querySelectorAll('.row-ck').forEach(cb => {
+      cb.checked = true;
+      const id = cb.dataset.id;
+      if (id) selectedLeadIds.add(id);
+    });
     const ca = el('checkAll'); if (ca) ca.checked = true;
   });
+  el('tableBody')?.addEventListener('change', e => {
+    if (e.target.classList.contains('row-ck')) {
+      const id = e.target.dataset.id;
+      if (id) {
+        if (e.target.checked) {
+          selectedLeadIds.add(id);
+        } else {
+          selectedLeadIds.delete(id);
+          const ca = el('checkAll'); if (ca) ca.checked = false;
+        }
+      }
+    }
+  });
   el('btnDelSel')?.addEventListener('click', () => {
-    const ids = new Set([...document.querySelectorAll('.row-ck:checked')].map(cb => cb.dataset.id));
-    if (!ids.size) return;
-    allLeads      = allLeads.filter(l => !ids.has(String(l.id)));
+    if (!selectedLeadIds.size) return;
+    allLeads      = allLeads.filter(l => !selectedLeadIds.has(String(l.id)));
     filteredLeads = applyFilter(allLeads, getFilterQuery());
+    selectedLeadIds.clear();
+    const ca = el('checkAll'); if (ca) ca.checked = false;
     saveLeads(); renderTableFull(); refreshStats();
   });
   document.querySelectorAll('.sortable').forEach(th => {
@@ -431,10 +565,14 @@ function appendRows(newLeads) {
 
   const q = getFilterQuery();
   const toShow = q ? newLeads.filter(l => Object.values(l).some(v => v && String(v).toLowerCase().includes(q))) : newLeads;
+  const isSelectAllChecked = el('checkAll')?.checked === true;
 
   toShow.forEach(lead => {
     rowCount++;
     const tmp = document.createElement('tbody');
+    if (isSelectAllChecked) {
+      selectedLeadIds.add(String(lead.id));
+    }
     tmp.innerHTML = buildRow(lead, rowCount);
     const row = tmp.firstElementChild;
     if (!row) return;
@@ -458,8 +596,10 @@ function buildRow(lead, idx) {
     ? `<span class="src-badge gmaps" title="Google Maps">G</span>`
     : `<span class="src-badge bing" title="Bing Maps">B</span>`;
 
+  const isChecked = selectedLeadIds.has(String(lead.id)) ? 'checked' : '';
+
   return `<tr>
-    <td class="tc"><input type="checkbox" class="row-ck" data-id="${e(lead.id)}"></td>
+    <td class="tc"><input type="checkbox" class="row-ck" data-id="${e(lead.id)}" ${isChecked}></td>
     <td class="tn">${idx}</td>
     <td class="tp">${srcBadge}</td>
     <td title="${e(lead.name)}">${e(lead.name)}</td>
@@ -583,7 +723,8 @@ function setupEnrich() {
     if (!missing) { alert('All leads already have email & phone!'); return; }
     if (!confirm(`Enrich ${missing} leads with missing data?\n\nThis will:\n• Scrape business websites for email/phone\n• Search Google & Bing for contact info\n\nTabs will open in the background.`)) return;
     isEnriching = true;
-    chrome.runtime.sendMessage({ action: 'startEnrich' });
+    const threads = parseInt(el('enrichThreads')?.value || '3');
+    chrome.runtime.sendMessage({ action: 'startEnrich', threads: threads });
     el('btnEnrich').style.display = 'none';
     el('btnStopEnrich').style.display = 'inline-flex';
     el('enrichBar').style.display = 'block';
@@ -1060,7 +1201,8 @@ function setupLinkedIn() {
     
     // Start enrichment targeting liLeads
     isEnriching = true;
-    chrome.runtime.sendMessage({ action: 'startEnrich', targetKey: 'liLeads' });
+    const threads = parseInt(el('enrichThreadsLinkedIn')?.value || '3');
+    chrome.runtime.sendMessage({ action: 'startEnrich', targetKey: 'liLeads', threads: threads });
     btnEnrich.style.display = 'none';
   });
 
@@ -1197,6 +1339,77 @@ async function setupNexBotix() {
   });
 
   el('btnNbRefresh')?.addEventListener('click', () => nbFetchStats());
+
+  async function performNbSync(btnId) {
+    if (!allLeads || allLeads.length === 0) {
+      alert('No leads to sync. Scrape some listings first.');
+      return;
+    }
+
+    const selectedCbs = document.querySelectorAll('.row-ck:checked');
+    let leadsToSync = [];
+    if (selectedCbs.length > 0) {
+      const selectedIds = new Set(Array.from(selectedCbs).map(cb => String(cb.dataset.id)));
+      leadsToSync = allLeads.filter(l => selectedIds.has(String(l.id)));
+    } else {
+      leadsToSync = allLeads;
+    }
+
+    if (leadsToSync.length === 0) {
+      alert('No leads selected to sync.');
+      return;
+    }
+
+    const btn = el(btnId);
+    const originalText = btn ? btn.textContent : 'Sync';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Syncing...';
+    }
+    try {
+      const items = leadsToSync.map(l => ({
+        name:     l.name     || '',
+        phone:    l.phone    || '',
+        address:  l.address  || '',
+        website:  l.website  || '',
+        category: l.category || '',
+        rating:   String(l.rating   || ''),
+        reviews:  String(l.reviews  || ''),
+        email:    l.email    || '',
+        keyword:  l.keyword  || '',
+        platform: l.platform || selectedPlatform || 'bing',
+      }));
+      const res = await fetch(`${nbServerUrl}/api/leads/ingest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': nbApiKey },
+        body: JSON.stringify({ leads: items })
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success) {
+          const ins = json.inserted || 0;
+          const upd = json.updated || 0;
+          alert(`Successfully synced leads to NexBotix!\n\n• New leads: ${ins}\n• Updated leads: ${upd}`);
+          const stats = json.data || json.stats;
+          if (stats) nbRenderStats(stats);
+        } else {
+          alert('Failed to sync leads: ' + (json.error || 'Unknown error'));
+        }
+      } else {
+        alert(`Failed to sync leads: Server returned ${res.status}`);
+      }
+    } catch (err) {
+      alert('Failed to sync leads: ' + err.message);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = originalText;
+      }
+    }
+  }
+
+  el('btnNbSync')?.addEventListener('click', () => performNbSync('btnNbSync'));
+  el('btnNbSyncDirect')?.addEventListener('click', () => performNbSync('btnNbSyncDirect'));
 
   if (nbApiKey) nbFetchStats();
   else nbRenderStatus(false);

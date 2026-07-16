@@ -53,24 +53,14 @@
   </div>
 
   <!-- ── Live Extraction Bar ── -->
-  <div class="live-bar" id="liveBar" style="display:none;">
-    <div class="live-bar-inner">
-      <div class="live-pulse" id="livePulse"></div>
-      <div class="loader-spinner" id="loaderSpinner"></div>
-      <div class="live-info">
-        <span class="live-keyword" id="liveKeyword">Scanning...</span>
-        <div class="live-counts">
-          <span class="live-num" id="liveCollected">0</span>
-          <span class="live-sep">/</span>
-          <span class="live-denom" id="liveTotal">0</span>
-          <span class="live-unit">this search</span>
-          <span class="live-divider">|</span>
-          <span class="live-total-all" id="liveTotalAll">0 total</span>
-        </div>
-      </div>
-      <div class="live-progress-wrap">
-        <div class="live-progress-bar" id="liveProgressBar"></div>
-      </div>
+  <!-- ── Active Sessions List ── -->
+  <div id="sessionsContainer" style="display:none; padding: 10px 14px; background: rgba(13,17,23,.95); border-bottom: 1px solid rgba(163,113,247,.2);">
+    <div style="font-size:11px; font-weight:700; color:#a371f7; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
+      <span>ACTIVE SCRAPING SESSIONS</span>
+      <span id="sessionsCountBadge" style="background:rgba(163,113,247,.2); padding:1px 5px; border-radius:10px; font-size:9px; color:#e6edf3;">0</span>
+    </div>
+    <div id="sessionsList" style="display:flex; flex-direction:column; gap:8px; max-height:160px; overflow-y:auto; padding-right:2px;">
+      <!-- Session cards will render here dynamically -->
     </div>
   </div>
 
@@ -188,12 +178,23 @@
         <input type="text" id="filterInput" class="filter-inp" placeholder="Filter results...">
       </div>
       <div class="toolbar-actions">
+        <select id="enrichThreads" class="input btn-xs" style="width:75px;height:24px;padding:2px 4px;font-size:10px;background:#0d1117;border:1px solid rgba(163,113,247,.3);color:#a371f7;border-radius:4px;display:inline-block;vertical-align:middle;margin-right:4px;" title="Concurrent threads (1-10)">
+          <option value="1">1 Thread</option>
+          <option value="2">2 Threads</option>
+          <option value="3" selected>3 Threads</option>
+          <option value="5">5 Threads</option>
+          <option value="10">10 Threads</option>
+        </select>
         <button id="btnEnrich" class="btn btn-xs btn-enrich" title="Find missing emails & phones from websites and search engines">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
           Enrich
         </button>
         <button id="btnStopEnrich" class="btn btn-xs btn-danger" style="display:none;">Stop</button>
         <button id="btnViewProgressEnrich" class="btn btn-xs" title="View background progress" style="border-color:rgba(6,182,212,.3);color:#06b6d4;">📡</button>
+        <button id="btnNbSyncDirect" class="btn btn-xs" style="background:linear-gradient(135deg,rgba(16,185,129,.2),rgba(5,150,105,.2));border:1px solid rgba(16,185,129,.45);color:#10b981;gap:4px;" title="Sync selected leads to NexBotix">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
+          Sync
+        </button>
         <button id="btnSelAll" class="btn btn-xs btn-ghost">Select All</button>
         <button id="btnDelSel" class="btn btn-xs btn-danger">Delete</button>
       </div>
@@ -516,6 +517,13 @@
           Search &amp; Extract
         </button>
         <button id="btnStopLinkedIn" class="btn btn-danger" style="display:none">⏹ Stop</button>
+        <select id="enrichThreadsLinkedIn" class="input btn-xs" style="width:75px;height:24px;padding:2px 4px;font-size:10px;background:#0d1117;border:1px solid rgba(16,185,129,.3);color:#10b981;border-radius:4px;display:inline-block;vertical-align:middle;margin-right:4px;" title="Concurrent threads (1-10)">
+          <option value="1">1 Thread</option>
+          <option value="2">2 Threads</option>
+          <option value="3" selected>3 Threads</option>
+          <option value="5">5 Threads</option>
+          <option value="10">10 Threads</option>
+        </select>
         <button id="btnEnrichLinkedIn" class="btn btn-ghost" style="border-color:rgba(16,185,129,.3);color:#10b981;" title="Enrich missing emails &amp; phones from the web">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4"/></svg>
           Enrich
@@ -604,10 +612,13 @@
       <div style="background:var(--border);border-radius:4px;height:6px;overflow:hidden;">
         <div id="nbUsageBar" style="height:100%;background:linear-gradient(90deg,#7c3aed,#a855f7);border-radius:4px;transition:width .4s;width:0%;"></div>
       </div>
-      <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:11px;color:var(--muted);">
+      <div style="display:flex;justify-content:space-between;margin-top:10px;font-size:11px;color:var(--muted);margin-bottom:12px;">
         <span>Total stored: <strong id="nbTotalCount">0</strong></span>
         <span id="nbTotalLimitLabel"></span>
       </div>
+      <button id="btnNbSync" class="btn btn-start" style="width:100%;font-size:11px;padding:8px 10px;background:linear-gradient(135deg,#7c3aed,#4f46e5);border:none;">
+        Sync Extracted Leads
+      </button>
     </div>
 
     <div style="margin-top:16px;padding:10px;background:rgba(124,58,237,.06);border-radius:8px;font-size:10.5px;color:var(--muted);line-height:1.6;">

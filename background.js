@@ -3,24 +3,65 @@
 // Supports Bing Maps & Google Maps
 // =============================================
 
-let mapsTabId          = null;
-let currentKeywordIdx  = 0;
-let keywords           = [];
-let scrapeConfig       = {};
-let isRunning          = false;
-let currentPlatform    = 'bing'; // 'bing' or 'gmaps'
+let sessions           = {};    // sessionId -> session object
 let enrichRunning      = false;
 let campRunning        = false;
 let campPaused         = false;
 let progressWindowId   = null;  // tracks the floating progress window
+let currentPlatform    = 'bing';
+
+/// Load sessions on startup
+let sessionsLoaded = false;
+let sessionsLoadingPromise = null;
+
+function ensureSessionsLoaded() {
+  if (sessionsLoaded) return Promise.resolve(sessions);
+  if (sessionsLoadingPromise) return sessionsLoadingPromise;
+
+  sessionsLoadingPromise = new Promise((resolve) => {
+    chrome.storage.local.get(['sessions'], (data) => {
+      sessions = data.sessions || {};
+      // Set all previously running sessions to stopped on SW boot/restart
+      let changed = false;
+      Object.keys(sessions).forEach(id => {
+        if (sessions[id].isRunning) {
+          sessions[id].isRunning = false;
+          sessions[id].status = 'stopped';
+          sessions[id].message = 'Worker restarted.';
+          changed = true;
+        }
+      });
+      if (changed) {
+        chrome.storage.local.set({ sessions });
+      }
+      sessionsLoaded = true;
+      resolve(sessions);
+    });
+  });
+
+  return sessionsLoadingPromise;
+}
+
+// Tab close listener to handle user manually closing Maps tabs
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === progressWindowId) {
+    progressWindowId = null;
+    return;
+  }
+  ensureSessionsLoaded().then(() => {
+    const session = Object.values(sessions).find(s => s.tabId === tabId);
+    if (session && session.isRunning) {
+      session.isRunning = false;
+      session.tabId = null;
+      setSessionStatus(session.id, 'stopped', 'Tab was closed.');
+      stopKeepalive();
+    }
+  });
+});
 
 // ─── Keepalive: prevent service-worker suspension ────────────────────────────
-// Chrome MV3 service workers suspend after ~30s of inactivity, which kills
-// any in-progress campaign or enrichment.  We use a 25-second alarm to
-// "ping" ourselves and stay alive for the duration of the job.
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'keepalive') {
-    // No-op — just waking the SW so it doesn't go idle
     console.log('[BG] keepalive tick');
   }
 });
@@ -29,8 +70,8 @@ function startKeepalive() {
   chrome.alarms.create('keepalive', { periodInMinutes: 0.4 }); // every ~24s
 }
 function stopKeepalive() {
-  // Only clear if neither campaign nor enrich is still running
-  if (!campRunning && !enrichRunning && !isRunning) {
+  const activeSessions = Object.values(sessions).some(s => s.isRunning);
+  if (!campRunning && !enrichRunning && !activeSessions) {
     chrome.alarms.clear('keepalive');
     console.log('[BG] keepalive cleared');
   }
@@ -62,8 +103,9 @@ async function openProgressWindow() {
 
 async function closeProgressWindow() {
   if (progressWindowId === null) return;
+  const activeSessions = Object.values(sessions).some(s => s.isRunning);
   // Only close if nothing else is running
-  if (campRunning || enrichRunning || isRunning) return;
+  if (campRunning || enrichRunning || activeSessions) return;
   try { await chrome.windows.remove(progressWindowId); } catch (_) {}
   progressWindowId = null;
 }
@@ -75,133 +117,184 @@ chrome.windows.onRemoved.addListener(winId => {
 
 // ─── Message handlers ─────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-
-  if (msg.action === 'scrape') {
-    keywords        = msg.keywords || [];
-    currentPlatform = msg.platform || 'bing';
-    scrapeConfig    = { limit: (msg.limit != null ? msg.limit : 50), options: msg.options || {}, delay: msg.delay || 2000 };
-    currentKeywordIdx = 0;
-    isRunning       = true;
-
-    if (keywords.length === 0) {
-      // Monitor mode — use existing Maps tab
-      startMonitorMode().catch(e => console.error('[BG] monitor error:', e));
-    } else {
-      startNextKeyword().catch(e => console.error('[BG] start error:', e));
-    }
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.action === 'stop' || msg.action === 'userStoppedFromPage') {
-    isRunning = false;
-    stopContentScript();
-    setStatus('idle', 'Extraction stopped.');
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.action === 'scrapeProgress') {
-    handleProgress(msg)
-      .then(() => sendResponse({ ok: true }))
-      .catch(e  => { console.error('[BG] progress error:', e); sendResponse({ ok: false }); });
-    return true; // async — keep channel open
-  }
-
-  if (msg.action === 'ping') {
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.action === 'getPlatform') {
-    sendResponse({ platform: currentPlatform });
-    return false;
-  }
-
-  if (msg.action === 'detectTabs') {
-    detectMapsTabs().then(result => sendResponse(result)).catch(() => sendResponse({ bing: false, gmaps: false }));
-    return true;
-  }
-
-  if (msg.action === 'startEnrich') {
-    enrichRunning = true;
-    startKeepalive();
-    openProgressWindow().catch(() => {});
-    runEnrichment(msg.targetKey || 'leads').catch(e => console.error('[BG] enrich error:', e));
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.action === 'stopEnrich') {
-    enrichRunning = false;
-    stopKeepalive();
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.action === 'startCampaign') {
-    campRunning = true; campPaused = false;
-    startKeepalive();
-    openProgressWindow().catch(() => {});
-    runCampaign(msg).catch(e => console.error('[BG] campaign error:', e));
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'pauseCampaign') {
-    campPaused = true;
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'resumeCampaign') {
-    campPaused = false;
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'stopCampaign') {
-    campRunning = false; campPaused = false;
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'sendTestEmail') {
-    sendSingleEmail(msg.to, msg.subject, msg.body)
-      .then(r => sendResponse(r))
-      .catch(e => sendResponse({ ok: false, error: e.message }));
-    return true;
-  }
-
-  if (msg.action === 'openProgressWindow') {
-    openProgressWindow().catch(() => {});
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (msg.action === 'startLinkedInMain') {
-    startLinkedInScraper(msg.url, msg.limit, msg.options).catch(console.error);
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'stopLinkedInMain') {
-    stopLinkedInScraper();
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'liProgress') {
-    handleLiProgress(msg).catch(console.error);
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'liNotLoggedIn') {
-    chrome.storage.local.set({ liStatus: { status: 'error_login' } });
-    sendResponse({ ok: true });
-    return false;
-  }
-  if (msg.action === 'liGetContactInfo') {
-    fetchLiContactInfo(msg.url).then(res => sendResponse(res)).catch(() => sendResponse({}));
-    return true; // async
-  }
-
-  return false;
+  handleMessageAsync(msg, sender, sendResponse);
+  return true; // Keep channel open for asynchronous responses
 });
+
+async function handleMessageAsync(msg, sender, sendResponse) {
+  try {
+    await ensureSessionsLoaded();
+
+    if (msg.action === 'scrape') {
+      const sessionId = 'session_' + Date.now() + '_' + Math.floor(Math.random() * 1000);
+      const newSession = {
+        id: sessionId,
+        platform: msg.platform || 'bing',
+        keywords: msg.keywords || [],
+        currentKeywordIdx: 0,
+        limit: msg.limit != null ? msg.limit : 50,
+        options: msg.options || {},
+        delay: msg.delay || 2000,
+        isRunning: true,
+        tabId: null,
+        collected: 0,
+        total: msg.keywords ? msg.keywords.length : 0,
+        status: 'loading',
+        message: 'Starting search...',
+        progress: 0,
+        timestamp: Date.now()
+      };
+
+      sessions[sessionId] = newSession;
+      await chrome.storage.local.set({ sessions });
+
+      startKeepalive();
+
+      if (newSession.keywords.length === 0) {
+        startSessionMonitorMode(sessionId).catch(e => console.error('[BG] monitor error:', e));
+      } else {
+        startSessionNextKeyword(sessionId).catch(e => console.error('[BG] start error:', e));
+      }
+      sendResponse({ ok: true, sessionId });
+      return;
+    }
+
+    if (msg.action === 'stop') {
+      Object.keys(sessions).forEach(id => {
+        stopSession(id);
+      });
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'stopSession') {
+      if (msg.sessionId) {
+        stopSession(msg.sessionId);
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'scrapeProgress') {
+      try {
+        await handleProgress(msg, sender.tab.id);
+        sendResponse({ ok: true });
+      } catch (e) {
+        console.error('[BG] progress error:', e);
+        sendResponse({ ok: false });
+      }
+      return;
+    }
+
+    if (msg.action === 'ping') {
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'getPlatform') {
+      sendResponse({ platform: currentPlatform });
+      return;
+    }
+
+    if (msg.action === 'detectTabs') {
+      try {
+        const result = await detectMapsTabs();
+        sendResponse(result);
+      } catch (_) {
+        sendResponse({ bing: false, gmaps: false });
+      }
+      return;
+    }
+
+    if (msg.action === 'startEnrich') {
+      enrichRunning = true;
+      startKeepalive();
+      openProgressWindow().catch(() => {});
+      runEnrichment(msg.targetKey || 'leads', msg.threads || 3).catch(e => console.error('[BG] enrich error:', e));
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'stopEnrich') {
+      enrichRunning = false;
+      stopKeepalive();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'startCampaign') {
+      campRunning = true; campPaused = false;
+      startKeepalive();
+      openProgressWindow().catch(() => {});
+      runCampaign(msg).catch(e => console.error('[BG] campaign error:', e));
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'pauseCampaign') {
+      campPaused = true;
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'resumeCampaign') {
+      campPaused = false;
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'stopCampaign') {
+      campRunning = false; campPaused = false;
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'sendTestEmail') {
+      try {
+        const r = await sendSingleEmail(msg.to, msg.subject, msg.body);
+        sendResponse(r);
+      } catch (e) {
+        sendResponse({ ok: false, error: e.message });
+      }
+      return;
+    }
+
+    if (msg.action === 'openProgressWindow') {
+      openProgressWindow().catch(() => {});
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'startLinkedInMain') {
+      startLinkedInScraper(msg.url, msg.limit, msg.options).catch(console.error);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'stopLinkedInMain') {
+      stopLinkedInScraper();
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'liProgress') {
+      handleLiProgress(msg).catch(console.error);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'liNotLoggedIn') {
+      chrome.storage.local.set({ liStatus: { status: 'error_login' } });
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'liGetContactInfo') {
+      try {
+        const res = await fetchLiContactInfo(msg.url);
+        sendResponse(res);
+      } catch (_) {
+        sendResponse({});
+      }
+      return;
+    }
+  } catch (err) {
+    console.error('[BG] Error inside message listener:', err);
+    sendResponse({ ok: false, error: err.message });
+  }
+}
 
 // ─── Detect which maps tabs are open ─────────────────────────────────────────
 async function detectMapsTabs() {
@@ -219,128 +312,134 @@ async function detectMapsTabs() {
   return { bing, gmaps, bingCount, gmapsCount };
 }
 
-// ─── Find an already-open Maps tab (platform-aware) ──────────────────────────
-async function findExistingMapsTab() {
-  const urlPattern = currentPlatform === 'gmaps'
-    ? '*://www.google.com/maps*'
-    : '*://www.bing.com/maps*';
+// ─── Monitor mode: use existing Maps tab without navigating ─────────────────
+async function startSessionMonitorMode(sessionId) {
+  const session = sessions[sessionId];
+  if (!session || !session.isRunning) return;
+
+  const platformName = session.platform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
+  await setSessionStatus(sessionId, 'running', `Looking for ${platformName} tab...`, 0);
+
+  let existingId = null;
+  const urlPattern = session.platform === 'gmaps' ? '*://www.google.com/maps*' : '*://www.bing.com/maps*';
   try {
     const tabs = await chrome.tabs.query({ url: urlPattern });
-    if (tabs.length > 0) return tabs[0].id;
+    if (tabs.length > 0) existingId = tabs[0].id;
   } catch (e) {
     console.warn('[BG] tab query error:', e);
   }
-  return null;
-}
 
-// ─── Monitor mode: use existing Maps tab without navigating ─────────────────
-async function startMonitorMode() {
-  const platformName = currentPlatform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
-  setStatus('running', `Looking for ${platformName} tab...`, 0);
-
-  const existingId = await findExistingMapsTab();
-  if (!existingId) {
-    setStatus('error', `No ${platformName} tab found. Open ${platformName} first and search for something.`);
-    isRunning = false;
-    return;
+  if (existingId) {
+    session.tabId = existingId;
+  } else {
+    const url = session.platform === 'gmaps' ? 'https://www.google.com/maps' : 'https://www.bing.com/maps';
+    const tab = await chrome.tabs.create({ url, active: true });
+    session.tabId = tab.id;
   }
 
-  mapsTabId = existingId;
-  setStatus('running', `Monitoring ${platformName} tab — move the map or scroll for more results.`, 0);
+  await chrome.storage.local.set({ sessions });
+  await setSessionStatus(sessionId, 'running', `Monitoring ${platformName} tab — drag map to load results.`, 0);
 
+  const contentScript = session.platform === 'gmaps' ? 'content-gmaps.js' : 'content.js';
   try {
-    const contentScript = currentPlatform === 'gmaps' ? 'content-gmaps.js' : 'content.js';
-    await sendToContentScript(mapsTabId, {
-      action:  'startMonitor',
-      limit:   scrapeConfig.limit,
-      options: scrapeConfig.options
+    await waitForTabLoad(session.tabId, 15000);
+    await sleep(2000);
+    await sendToContentScript(session.tabId, {
+      action: 'startMonitor',
+      options: session.options
     }, contentScript);
   } catch (err) {
-    console.error('[BG] monitor start error:', err.message);
-    setStatus('error', `Could not connect to ${platformName} tab: ${err.message}`);
-    isRunning = false;
+    await setSessionStatus(sessionId, 'error', `Failed to start monitor: ${err.message}`);
   }
 }
 
 // ─── Start scraping the next keyword ─────────────────────────────────────────
-async function startNextKeyword() {
-  if (!isRunning || currentKeywordIdx >= keywords.length) {
-    if (isRunning) {
-      const data  = await chrome.storage.local.get(['leads']);
-      const total = (data.leads || []).length;
-      setStatus('done', `All done! ${total} total leads collected.`);
-      isRunning = false;
+async function startSessionNextKeyword(sessionId) {
+  const session = sessions[sessionId];
+  if (!session || !session.isRunning) return;
+
+  if (session.currentKeywordIdx >= session.keywords.length) {
+    await setSessionStatus(sessionId, 'done', `Finished. ${session.collected} leads collected in this session.`, 100);
+    session.isRunning = false;
+    if (session.tabId) {
+      chrome.tabs.remove(session.tabId).catch(() => {});
+      session.tabId = null;
     }
+    await chrome.storage.local.set({ sessions });
     return;
   }
 
-  const keyword    = keywords[currentKeywordIdx];
-  const keywordNum = currentKeywordIdx + 1;
-  const total      = keywords.length;
+  const keyword = session.keywords[session.currentKeywordIdx];
+  const keywordNum = session.currentKeywordIdx + 1;
+  const total = session.keywords.length;
 
-  setStatus('running', `Searching "${keyword}" (${keywordNum}/${total})...`,
-    Math.round((currentKeywordIdx / total) * 100));
+  await setSessionStatus(
+    sessionId,
+    'running',
+    `Searching "${keyword}" (${keywordNum}/${total})...`,
+    Math.round((session.currentKeywordIdx / total) * 100)
+  );
 
-  // Build URL based on platform
-  const url = currentPlatform === 'gmaps'
+  const url = session.platform === 'gmaps'
     ? `https://www.google.com/maps/search/${encodeURIComponent(keyword)}/`
     : `https://www.bing.com/maps?q=${encodeURIComponent(keyword)}`;
 
-  const contentScript = currentPlatform === 'gmaps' ? 'content-gmaps.js' : 'content.js';
+  const contentScript = session.platform === 'gmaps' ? 'content-gmaps.js' : 'content.js';
 
   try {
-    // ── Prefer an existing Maps tab over opening a new one ──
-    const existingId = await findExistingMapsTab();
-
-    if (existingId) {
-      mapsTabId = existingId;
-      await chrome.tabs.update(mapsTabId, { url });
-    } else if (mapsTabId !== null) {
+    if (session.tabId !== null) {
       try {
-        await chrome.tabs.get(mapsTabId);
-        await chrome.tabs.update(mapsTabId, { url });
+        await chrome.tabs.get(session.tabId);
+        await chrome.tabs.update(session.tabId, { url });
       } catch (e) {
-        mapsTabId = null;
+        session.tabId = null;
       }
     }
 
-    if (mapsTabId === null) {
+    if (session.tabId === null) {
       const tab = await chrome.tabs.create({ url, active: false });
-      mapsTabId = tab.id;
+      session.tabId = tab.id;
+      await chrome.storage.local.set({ sessions });
     }
 
-    await waitForTabLoad(mapsTabId, 15000);
-    // Google Maps SPA takes a bit longer to render
-    await sleep(currentPlatform === 'gmaps' ? 4000 : 2500);
+    await waitForTabLoad(session.tabId, 15000);
+    await sleep(session.platform === 'gmaps' ? 4000 : 2500);
 
-    await sendToContentScript(mapsTabId, {
+    await sendToContentScript(session.tabId, {
       action:  'startScrape',
       keyword,
-      limit:   scrapeConfig.limit,
-      options: scrapeConfig.options
+      limit:   session.limit,
+      options: session.options
     }, contentScript);
 
   } catch (err) {
-    console.error('[BG] keyword error:', keyword, err.message);
-    setStatus('error', `Error on "${keyword}": ${err.message}`);
-    advanceToNextKeyword();
+    console.error(`[BG] session ${sessionId} keyword error:`, keyword, err.message);
+    await setSessionStatus(sessionId, 'error', `Error on "${keyword}": ${err.message}`);
+    session.currentKeywordIdx++;
+    await chrome.storage.local.set({ sessions });
+    setTimeout(() => startSessionNextKeyword(sessionId).catch(console.error), 1000);
   }
 }
 
 // ─── Handle live progress messages from content script ───────────────────────
-async function handleProgress(msg) {
+async function handleProgress(msg, tabId) {
   const { collected, total, newLeads, status, message } = msg;
-  const isMonitorMode = keywords.length === 0;
 
-  // Handle loading state during page/scroll loading
+  const session = Object.values(sessions).find(s => s.tabId === tabId);
+  if (!session) {
+    console.warn(`[BG] Progress received for unknown session tab: ${tabId}`);
+    return;
+  }
+  const sessionId = session.id;
+  const isMonitorMode = session.keywords.length === 0;
+
   if (status === 'loading' && message) {
-    setStatus('loading', message, null, null, collected, total);
+    await setSessionStatus(sessionId, 'loading', message, session.progress, collected, total);
     return;
   }
 
-  // Persist deduplicated new leads
   if (newLeads && newLeads.length > 0) {
-    const keyword = isMonitorMode ? 'monitor' : (keywords[currentKeywordIdx] || '');
+    const keyword = isMonitorMode ? 'monitor' : (session.keywords[session.currentKeywordIdx] || '');
     const data    = await chrome.storage.local.get(['leads']);
     const existing = data.leads || [];
 
@@ -351,7 +450,7 @@ async function handleProgress(msg) {
     );
 
     const toAdd = newLeads
-      .map(l => ({ ...l, keyword, platform: currentPlatform }))
+      .map(l => ({ ...l, keyword, platform: session.platform }))
       .filter(l => {
         const key = (l.name || '').toLowerCase().trim() + '|' + (l.address || '').toLowerCase().trim();
         if (!key || key === '|' || existingKeys.has(key)) return false;
@@ -361,67 +460,72 @@ async function handleProgress(msg) {
 
     if (toAdd.length > 0) {
       await chrome.storage.local.set({ leads: [...existing, ...toAdd] });
+      session.collected += toAdd.length;
     }
 
     const totalStored = existing.length + toAdd.length;
-    const platformName = currentPlatform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
+    const platformName = session.platform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
 
-    // Push live counter update to popup
     if (isMonitorMode) {
-      setStatus(
+      await setSessionStatus(
+        sessionId,
         'running',
-        message || `Monitoring ${platformName} — ${totalStored} leads collected. Drag map for more.`,
-        null, toAdd, collected, total, totalStored
+        message || `Monitoring ${platformName} — ${totalStored} leads collected.`,
+        session.progress, collected, total
       );
     } else {
-      setStatus(
+      await setSessionStatus(
+        sessionId,
         'running',
-        `"${keywords[currentKeywordIdx] || ''}" \u2014 Collected ${collected} / ${total}`,
-        null, toAdd, collected, total, totalStored
+        `"${session.keywords[session.currentKeywordIdx] || ''}" — Collected ${collected} / ${total}`,
+        session.progress, collected, total
       );
     }
   }
 
-  // Terminal states
-  if (status === 'done' && isRunning) {
+  if (status === 'done' && session.isRunning) {
     if (isMonitorMode) {
-      const data  = await chrome.storage.local.get(['leads']);
-      const count = (data.leads || []).length;
-      setStatus('done', `Limit reached. ${count} total leads collected.`);
-      isRunning = false;
+      await setSessionStatus(sessionId, 'done', `Finished. ${session.collected} leads collected.`);
+      session.isRunning = false;
+      await chrome.storage.local.set({ sessions });
     } else {
-      if (scrapeConfig.options && scrapeConfig.options.email) {
-        await fetchEmailsForBatch().catch(e => console.error('[BG] email err:', e));
+      if (session.options && session.options.email) {
+        await fetchEmailsForBatch(sessionId).catch(e => console.error('[BG] email err:', e));
       }
-      await sleep(scrapeConfig.delay || 2000);
-      currentKeywordIdx++;
-      await startNextKeyword();
+      await sleep(session.delay || 2000);
+      session.currentKeywordIdx++;
+      await chrome.storage.local.set({ sessions });
+      await startSessionNextKeyword(sessionId);
     }
 
-  } else if (status === 'error' && isRunning) {
+  } else if (status === 'error' && session.isRunning) {
     if (isMonitorMode) {
-      setStatus('error', message || 'Error during monitoring.');
-      isRunning = false;
+      await setSessionStatus(sessionId, 'error', message || 'Error during monitoring.');
+      session.isRunning = false;
+      await chrome.storage.local.set({ sessions });
     } else {
-      currentKeywordIdx++;
-      await startNextKeyword();
+      session.currentKeywordIdx++;
+      await chrome.storage.local.set({ sessions });
+      await startSessionNextKeyword(sessionId);
     }
 
   } else if (status === 'stopped') {
-    isRunning = false;
-    setStatus('stopped', message || 'Stopped.');
+    session.isRunning = false;
+    await setSessionStatus(sessionId, 'stopped', message || 'Stopped.');
   }
 }
 
 // ─── Email extraction from websites ──────────────────────────────────────────
-async function fetchEmailsForBatch() {
+async function fetchEmailsForBatch(sessionId) {
+  const session = sessions[sessionId];
+  if (!session) return;
   const data    = await chrome.storage.local.get(['leads']);
   const leads   = data.leads || [];
   const noEmail = leads.filter(l => l.website && !l.email).slice(0, 20);
   let changed   = false;
 
   for (let i = 0; i < noEmail.length; i++) {
-    if (!isRunning) break;
+    if (!session.isRunning) break;
     try {
       const email = await fetchEmailFromPage(noEmail[i].website);
       if (email) {
@@ -450,9 +554,17 @@ async function fetchEmailFromPage(url) {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-function advanceToNextKeyword() {
-  currentKeywordIdx++;
-  if (isRunning) setTimeout(() => startNextKeyword().catch(console.error), 1000);
+function stopSession(sessionId) {
+  const session = sessions[sessionId];
+  if (!session) return;
+  session.isRunning = false;
+  if (session.tabId) {
+    chrome.tabs.sendMessage(session.tabId, { action: 'stopScrape' }).catch(() => {});
+    chrome.tabs.remove(session.tabId).catch(() => {});
+    session.tabId = null;
+  }
+  setSessionStatus(sessionId, 'stopped', 'Stopped.');
+  stopKeepalive();
 }
 
 function waitForTabLoad(tabId, timeout) {
@@ -473,7 +585,7 @@ function waitForTabLoad(tabId, timeout) {
 
 async function sendToContentScript(tabId, message, contentScriptFile) {
   let lastErr = null;
-  const scriptFile = contentScriptFile || (currentPlatform === 'gmaps' ? 'content-gmaps.js' : 'content.js');
+  const scriptFile = contentScriptFile;
 
   // First try: see if content script is already there
   try {
@@ -510,21 +622,28 @@ async function sendToContentScript(tabId, message, contentScriptFile) {
   throw new Error('Content script not responding: ' + (lastErr ? lastErr.message : '?'));
 }
 
-function stopContentScript() {
-  if (mapsTabId === null) return;
-  chrome.tabs.sendMessage(mapsTabId, { action: 'stopScrape' }).catch(function () {});
-}
+async function setSessionStatus(sessionId, status, message, progress, collected, total) {
+  const session = sessions[sessionId];
+  if (!session) return;
 
-function setStatus(type, message, progress, newLeads, kCollected, kTotal, totalLeads) {
+  session.status = status;
+  session.message = message || '';
+  if (progress !== undefined && progress !== null) session.progress = progress;
+  if (collected !== undefined && collected !== null) session.collected = collected;
+  if (total !== undefined && total !== null) session.total = total;
+  session.lastUpdated = Date.now();
+
+  await chrome.storage.local.set({ sessions });
+
+  // Update legacy scrapeStatus for compatibility
   chrome.storage.local.set({
     scrapeStatus: {
-      type, message: message || '',
-      progress: progress !== undefined ? progress : null,
-      newLeads: newLeads || [],
-      kCollected: kCollected || 0,
-      kTotal: kTotal || 0,
-      totalLeads: totalLeads || 0,
-      platform: currentPlatform,
+      type: status,
+      message: message || '',
+      progress: session.progress,
+      kCollected: session.collected,
+      kTotal: session.total,
+      platform: session.platform,
       ts: Date.now()
     }
   });
@@ -542,63 +661,151 @@ function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 // ENRICHMENT ENGINE — fills missing email/phone from websites & search dorking
 // ═══════════════════════════════════════════════════════════════════════════════
 
-async function runEnrichment(storageKey = 'leads') {
+async function runEnrichment(storageKey = 'leads', concurrency = 3) {
   const data = await chrome.storage.local.get([storageKey]);
-  const leads = data[storageKey] || [];
+  let leads = data[storageKey] || [];
   const toEnrich = leads.filter(l => !l.email || !l.phone);
   if (!toEnrich.length) {
     setEnrichStatus(0, 0, 'Nothing to enrich — all leads have email & phone.');
     return;
   }
+
   let done = 0;
-  for (const lead of toEnrich) {
-    if (!enrichRunning) break;
-    setEnrichStatus(done, toEnrich.length, lead.name);
-    let foundEmail = lead.email || '';
-    let foundPhone = lead.phone || '';
-    // Strategy 1: Scrape website pages
-    if (lead.website && (!foundEmail || !foundPhone)) {
-      const pages = [lead.website];
-      try {
-        const base = new URL(lead.website).origin;
-        pages.push(base + '/contact', base + '/contact-us', base + '/about');
-      } catch(_) {}
-      for (const pageUrl of pages) {
-        if (!enrichRunning) break;
-        if (foundEmail && foundPhone) break;
-        const r = await scrapePageContact(pageUrl);
-        if (r.email && !foundEmail) foundEmail = r.email;
-        if (r.phone && !foundPhone) foundPhone = r.phone;
+  const total = toEnrich.length;
+  setEnrichStatus(done, total, `Starting enrichment with ${concurrency} threads...`);
+
+  // Promise Chain lock for storage saves to avoid concurrent write conflicts
+  let storageLock = Promise.resolve();
+  const safeSaveLeads = (leadsArray) => {
+    storageLock = storageLock.then(async () => {
+      await chrome.storage.local.set({ [storageKey]: leadsArray });
+    });
+    return storageLock;
+  };
+
+  let queue = [...toEnrich];
+  let queueIndex = 0;
+
+  const worker = async () => {
+    while (queueIndex < queue.length && enrichRunning) {
+      const lead = queue[queueIndex++];
+      if (!lead) continue;
+
+      setEnrichStatus(done, total, `Enriching: ${lead.name}`);
+
+      let foundEmail = lead.email || '';
+      let foundPhone = lead.phone || '';
+      let foundWebsite = lead.website || '';
+
+      const promises = [];
+
+      // 1. Scrape existing website (if any)
+      if (foundWebsite && foundWebsite !== 'None' && (!foundEmail || !foundPhone)) {
+        promises.push((async () => {
+          try {
+            // Ensure website has a valid protocol prefix
+            let siteUrl = foundWebsite;
+            if (!/^https?:\/\//i.test(siteUrl)) {
+              siteUrl = 'http://' + siteUrl;
+            }
+
+            // Fetch homepage first
+            const r = await scrapePageContact(siteUrl);
+            if (r.email && !foundEmail) foundEmail = r.email;
+            if (r.phone && !foundPhone) foundPhone = r.phone;
+
+            if (foundEmail && foundPhone) return;
+
+            // Gather secondary page URLs
+            let pages = [...(r.links || [])];
+            
+            try {
+              const base = new URL(siteUrl).origin;
+              const defaults = [base + '/contact', base + '/contact-us', base + '/about', base + '/privacy-statement', base + '/privacy-policy'];
+              
+              // Add defaults that are not already present
+              defaults.forEach(dUrl => {
+                if (!pages.includes(dUrl)) pages.push(dUrl);
+              });
+            } catch (_) {
+              // If base URL parsing fails, just use the extracted links
+            }
+
+            // Limit to max 6 secondary pages to prevent endless scraping
+            pages = pages.slice(0, 6);
+
+            for (const pageUrl of pages) {
+              if (!enrichRunning) break;
+              if (foundEmail && foundPhone) break;
+              try {
+                if (/^https?:\/\//i.test(pageUrl)) {
+                  const rSec = await scrapePageContact(pageUrl);
+                  if (rSec.email && !foundEmail) foundEmail = rSec.email;
+                  if (rSec.phone && !foundPhone) foundPhone = rSec.phone;
+                }
+              } catch (_) {}
+            }
+          } catch(err) {
+            console.error('[BG] Scraping site pages error:', foundWebsite, err);
+          }
+        })());
       }
+
+      // 2. Google Search OSINT / Dorking
+      promises.push((async () => {
+        if (!enrichRunning) return;
+        const q = `${lead.name} ${lead.address || ''}`;
+        const googleRes = await searchDork(q, 'google');
+        if (googleRes.email && !foundEmail) foundEmail = googleRes.email;
+        if (googleRes.phone && !foundPhone) foundPhone = googleRes.phone;
+        if (googleRes.website && !foundWebsite) foundWebsite = googleRes.website;
+      })());
+
+      // 3. Bing Search OSINT / Dorking
+      promises.push((async () => {
+        if (!enrichRunning) return;
+        const q = `${lead.name} ${lead.address || ''}`;
+        const bingRes = await searchDork(q, 'bing');
+        if (bingRes.email && !foundEmail) foundEmail = bingRes.email;
+        if (bingRes.phone && !foundPhone) foundPhone = bingRes.phone;
+        if (bingRes.website && !foundWebsite) foundWebsite = bingRes.website;
+      })());
+
+      // Run techniques concurrently
+      await Promise.all(promises);
+
+      // Save details to leads array
+      const idx = leads.findIndex(x => x.id === lead.id);
+      if (idx >= 0) {
+        if (foundEmail) leads[idx].email = foundEmail;
+        if (foundPhone) leads[idx].phone = foundPhone;
+        if (foundWebsite) leads[idx].website = foundWebsite;
+      }
+
+      done++;
+      setEnrichStatus(done, total, `Completed: ${lead.name}`);
+
+      if (done % 2 === 0 || done === total) {
+        await safeSaveLeads(leads);
+      }
+
+      await sleep(300);
     }
-    // Strategy 2: Google dork
-    if (!foundEmail && enrichRunning) {
-      const r = await searchDork(lead.name, 'google');
-      if (r.email) foundEmail = r.email;
-      if (r.phone && !foundPhone) foundPhone = r.phone;
-    }
-    // Strategy 3: Bing dork
-    if (!foundEmail && enrichRunning) {
-      const r = await searchDork(lead.name, 'bing');
-      if (r.email) foundEmail = r.email;
-      if (r.phone && !foundPhone) foundPhone = r.phone;
-    }
-    // Update lead in array
-    const idx = leads.findIndex(x => x.id === lead.id);
-    if (idx >= 0) {
-      if (foundEmail) leads[idx].email = foundEmail;
-      if (foundPhone) leads[idx].phone = foundPhone;
-    }
-    done++;
-    if (done % 3 === 0) await chrome.storage.local.set({ [storageKey]: leads });
-    await sleep(300);
+  };
+
+  // Spawn worker threads
+  const workers = [];
+  const activeConcurrency = Math.min(concurrency, toEnrich.length);
+  for (let i = 0; i < activeConcurrency; i++) {
+    workers.push(worker());
   }
-  await chrome.storage.local.set({ [storageKey]: leads });
+
+  await Promise.all(workers);
+  await safeSaveLeads(leads);
+
   enrichRunning = false;
   stopKeepalive();
-  setEnrichStatus(done, toEnrich.length, 'Done! Reload results to see updates.');
-  // Leave the progress window open so the user can read the final result;
-  // it auto-closes after 8 seconds via the progress page itself.
+  setEnrichStatus(done, total, 'Done! Reload results to see updates.');
 }
 
 function setEnrichStatus(done, total, detail) {
@@ -620,15 +827,15 @@ async function scrapePageContact(url) {
     });
     await chrome.tabs.remove(tabId).catch(() => {});
     const d = results?.[0]?.result || {};
-    return { email: d.emails?.[0] || '', phone: d.phones?.[0] || '' };
+    return { email: d.emails?.[0] || '', phone: d.phones?.[0] || '', links: d.links || [] };
   } catch(e) {
     if (tabId) await chrome.tabs.remove(tabId).catch(() => {});
-    return { email: '', phone: '' };
+    return { email: '', phone: '', links: [] };
   }
 }
 
 function extractContactFromPage() {
-  const res = { emails: [], phones: [] };
+  const res = { emails: [], phones: [], links: [] };
   // mailto links
   document.querySelectorAll('a[href^="mailto:"]').forEach(a => {
     const e = a.href.replace('mailto:', '').split('?')[0].trim().toLowerCase();
@@ -638,6 +845,27 @@ function extractContactFromPage() {
   document.querySelectorAll('a[href^="tel:"]').forEach(a => {
     const p = a.href.replace('tel:', '').replace(/%20/g, ' ').trim();
     if (p.replace(/\D/g, '').length >= 7) res.phones.push(p);
+  });
+  // Find important links
+  const homepageOrigin = window.location.origin;
+  document.querySelectorAll('a[href]').forEach(a => {
+    try {
+      const url = new URL(a.href, window.location.href);
+      if (url.origin === homepageOrigin) {
+        const path = url.pathname.toLowerCase();
+        if (
+          path.includes('contact') || 
+          path.includes('about') || 
+          path.includes('privacy') || 
+          path.includes('terms') || 
+          path.includes('legal') || 
+          path.includes('policy') || 
+          path.includes('statement')
+        ) {
+          res.links.push(url.href);
+        }
+      }
+    } catch (_) {}
   });
   // Text scan
   const text = document.body?.innerText || '';
@@ -665,11 +893,12 @@ function extractContactFromPage() {
   });
   res.emails = [...new Set(res.emails)].filter(e => /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(e));
   res.phones = [...new Set(res.phones)];
+  res.links = [...new Set(res.links)];
   return res;
 }
 
-async function searchDork(name, engine) {
-  const q = encodeURIComponent('"' + name + '" email OR contact OR @');
+async function searchDork(qTerm, engine) {
+  const q = encodeURIComponent('"' + qTerm + '" email OR contact OR website OR phone');
   const url = engine === 'google'
     ? 'https://www.google.com/search?q=' + q
     : 'https://www.bing.com/search?q=' + q;
@@ -681,18 +910,22 @@ async function searchDork(name, engine) {
     await sleep(1000);
     const results = await chrome.scripting.executeScript({
       target: { tabId },
-      func: extractEmailsFromSearch
+      func: extractDetailsFromSearch
     });
     await chrome.tabs.remove(tabId).catch(() => {});
     const d = results?.[0]?.result || {};
-    return { email: d.emails?.[0] || '', phone: '' };
+    return {
+      email: d.emails?.[0] || '',
+      phone: d.phones?.[0] || '',
+      website: d.websites?.[0] || ''
+    };
   } catch(e) {
     if (tabId) await chrome.tabs.remove(tabId).catch(() => {});
-    return { email: '', phone: '' };
+    return { email: '', phone: '', website: '' };
   }
 }
 
-function extractEmailsFromSearch() {
+function extractDetailsFromSearch() {
   const text = document.body?.innerText || '';
   const emails = [...new Set(
     (text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [])
@@ -702,7 +935,37 @@ function extractEmailsFromSearch() {
     !e.includes('example') && !e.includes('sentry') &&
     !/\.(png|jpg|gif|svg|css|js)$/i.test(e)
   );
-  return { emails };
+
+  const phones = [];
+  (text.match(/(?:\+?\d{1,3}[-.\s]?)?\(?\d{2,5}\)?[-.\s]?\d{3,4}[-.\s]?\d{3,4}/g) || []).forEach(p => {
+    const raw = p.replace(/\D/g, '');
+    if (raw.length >= 7 && raw.length <= 15) {
+      phones.push(p.trim());
+    }
+  });
+
+  const websites = [];
+  document.querySelectorAll('a').forEach(a => {
+    try {
+      const url = a.href;
+      if (!url || url.startsWith('javascript:') || url.startsWith('#')) return;
+      const parsed = new URL(url);
+      const host = parsed.hostname.toLowerCase();
+      if (host.includes('google.') || host.includes('bing.') || host.includes('yahoo.') || 
+          host.includes('facebook.com') || host.includes('instagram.com') || host.includes('linkedin.com') ||
+          host.includes('twitter.com') || host.includes('yelp.com') || host.includes('youtube.com') || 
+          host.includes('tripadvisor.com') || host.includes('mapquest.com') || host.includes('pinterest.com')) {
+        return;
+      }
+      websites.push(parsed.origin);
+    } catch(_) {}
+  });
+
+  return {
+    emails,
+    phones: [...new Set(phones)],
+    websites: [...new Set(websites)]
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
