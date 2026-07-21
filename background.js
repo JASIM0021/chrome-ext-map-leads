@@ -77,16 +77,146 @@ function stopKeepalive() {
   }
 }
 
-// ─── Progress Window ─────────────────────────────────────────────────────────
-async function openProgressWindow() {
-  // Reuse existing window if still open
-  if (progressWindowId !== null) {
+// ─── Dedicated Windows for Scraping and Enrichment ───────────────────────────
+let scrapingWindowPromise = null;
+let enrichmentWindowPromise = null;
+
+async function getScrapingWindow() {
+  if (scrapingWindowPromise) {
     try {
-      await chrome.windows.get(progressWindowId);
-      chrome.windows.update(progressWindowId, { focused: true });
+      const winId = await scrapingWindowPromise;
+      await chrome.windows.get(winId);
+      return winId;
+    } catch (_) {
+      scrapingWindowPromise = null;
+    }
+  }
+
+  scrapingWindowPromise = (async () => {
+    const data = await chrome.storage.local.get(['scrapingWindowId']);
+    let winId = data.scrapingWindowId || null;
+    if (winId !== null) {
+      try {
+        await chrome.windows.get(winId);
+        return winId;
+      } catch (_) {
+        winId = null;
+      }
+    }
+    const win = await chrome.windows.create({
+      type: 'normal',
+      focused: true
+    });
+    await chrome.storage.local.set({ scrapingWindowId: win.id });
+    return win.id;
+  })();
+
+  return scrapingWindowPromise;
+}
+
+async function getEnrichmentWindow() {
+  if (enrichmentWindowPromise) {
+    try {
+      const winId = await enrichmentWindowPromise;
+      await chrome.windows.get(winId);
+      return winId;
+    } catch (_) {
+      enrichmentWindowPromise = null;
+    }
+  }
+
+  enrichmentWindowPromise = (async () => {
+    const data = await chrome.storage.local.get(['enrichmentWindowId']);
+    let winId = data.enrichmentWindowId || null;
+    if (winId !== null) {
+      try {
+        await chrome.windows.get(winId);
+        return winId;
+      } catch (_) {
+        winId = null;
+      }
+    }
+    const win = await chrome.windows.create({
+      type: 'normal',
+      focused: false
+    });
+    await chrome.storage.local.set({ enrichmentWindowId: win.id });
+    return win.id;
+  })();
+
+  return enrichmentWindowPromise;
+}
+
+async function createOrUpdateScrapeTab(sessionId, url, active) {
+  const winId = await getScrapingWindow();
+  let tabId = null;
+  const session = sessions[sessionId];
+  if (session && session.tabId !== null) {
+    try {
+      const t = await chrome.tabs.get(session.tabId);
+      if (t.windowId === winId) {
+        tabId = session.tabId;
+      }
+    } catch (_) {}
+  }
+
+  if (!tabId) {
+    const tabs = await chrome.tabs.query({ windowId: winId });
+    const isGmaps = url.includes('google.com/maps');
+    const existing = tabs.find(t => isGmaps ? t.url.includes('google.com/maps') : t.url.includes('bing.com/maps'));
+    if (existing) {
+      tabId = existing.id;
+    }
+  }
+
+  if (tabId) {
+    await chrome.tabs.update(tabId, { url, active });
+    return tabId;
+  } else {
+    const tab = await chrome.tabs.create({ windowId: winId, url, active });
+    try {
+      const allTabs = await chrome.tabs.query({ windowId: winId });
+      const blankTab = allTabs.find(t => t.url === 'about:blank' || t.url.startsWith('chrome://newtab'));
+      if (blankTab && allTabs.length > 1) {
+        await chrome.tabs.remove(blankTab.id);
+      }
+    } catch (_) {}
+    return tab.id;
+  }
+}
+
+async function createEnrichTab(url) {
+  const winId = await getEnrichmentWindow();
+  const tab = await chrome.tabs.create({ windowId: winId, url, active: false });
+  try {
+    const allTabs = await chrome.tabs.query({ windowId: winId });
+    const blankTab = allTabs.find(t => t.url === 'about:blank' || t.url.startsWith('chrome://newtab'));
+    if (blankTab && allTabs.length > 1) {
+      await chrome.tabs.remove(blankTab.id);
+    }
+  } catch (_) {}
+  return tab;
+}
+
+// ─── Progress Window ─────────────────────────────────────────────────────────
+async function getProgressWindowId() {
+  const data = await chrome.storage.local.get(['progressWindowId']);
+  return data.progressWindowId || null;
+}
+
+async function setProgressWindowId(val) {
+  await chrome.storage.local.set({ progressWindowId: val });
+}
+
+async function openProgressWindow() {
+  let winId = await getProgressWindowId();
+  if (winId !== null) {
+    try {
+      await chrome.windows.get(winId);
+      chrome.windows.update(winId, { focused: true });
       return;
     } catch (_) {
-      progressWindowId = null;
+      await setProgressWindowId(null);
     }
   }
   const win = await chrome.windows.create({
@@ -96,23 +226,34 @@ async function openProgressWindow() {
     height: 560,
     top:    40,
     left:   40,
-    focused: false   // don't steal focus from the user's current tab
+    focused: false
   });
-  progressWindowId = win.id;
+  await setProgressWindowId(win.id);
 }
 
 async function closeProgressWindow() {
-  if (progressWindowId === null) return;
+  let winId = await getProgressWindowId();
+  if (winId === null) return;
   const activeSessions = Object.values(sessions).some(s => s.isRunning);
-  // Only close if nothing else is running
   if (campRunning || enrichRunning || activeSessions) return;
-  try { await chrome.windows.remove(progressWindowId); } catch (_) {}
-  progressWindowId = null;
+  try { await chrome.windows.remove(winId); } catch (_) {}
+  await setProgressWindowId(null);
 }
 
-// Clean up reference if user manually closes the window
-chrome.windows.onRemoved.addListener(winId => {
-  if (winId === progressWindowId) progressWindowId = null;
+// Clean up references if user manually closes windows
+chrome.windows.onRemoved.addListener(async (winId) => {
+  const data = await chrome.storage.local.get(['progressWindowId', 'scrapingWindowId', 'enrichmentWindowId']);
+  if (winId === data.progressWindowId) {
+    await chrome.storage.local.set({ progressWindowId: null });
+  }
+  if (winId === data.scrapingWindowId) {
+    await chrome.storage.local.set({ scrapingWindowId: null });
+    scrapingWindowPromise = null;
+  }
+  if (winId === data.enrichmentWindowId) {
+    await chrome.storage.local.set({ enrichmentWindowId: null });
+    enrichmentWindowPromise = null;
+  }
 });
 
 // ─── Message handlers ─────────────────────────────────────────────────────────
@@ -320,22 +461,8 @@ async function startSessionMonitorMode(sessionId) {
   const platformName = session.platform === 'gmaps' ? 'Google Maps' : 'Bing Maps';
   await setSessionStatus(sessionId, 'running', `Looking for ${platformName} tab...`, 0);
 
-  let existingId = null;
-  const urlPattern = session.platform === 'gmaps' ? '*://www.google.com/maps*' : '*://www.bing.com/maps*';
-  try {
-    const tabs = await chrome.tabs.query({ url: urlPattern });
-    if (tabs.length > 0) existingId = tabs[0].id;
-  } catch (e) {
-    console.warn('[BG] tab query error:', e);
-  }
-
-  if (existingId) {
-    session.tabId = existingId;
-  } else {
-    const url = session.platform === 'gmaps' ? 'https://www.google.com/maps' : 'https://www.bing.com/maps';
-    const tab = await chrome.tabs.create({ url, active: true });
-    session.tabId = tab.id;
-  }
+  const url = session.platform === 'gmaps' ? 'https://www.google.com/maps' : 'https://www.bing.com/maps';
+  session.tabId = await createOrUpdateScrapeTab(sessionId, url, true);
 
   await chrome.storage.local.set({ sessions });
   await setSessionStatus(sessionId, 'running', `Monitoring ${platformName} tab — drag map to load results.`, 0);
@@ -387,20 +514,7 @@ async function startSessionNextKeyword(sessionId) {
   const contentScript = session.platform === 'gmaps' ? 'content-gmaps.js' : 'content.js';
 
   try {
-    if (session.tabId !== null) {
-      try {
-        await chrome.tabs.get(session.tabId);
-        await chrome.tabs.update(session.tabId, { url });
-      } catch (e) {
-        session.tabId = null;
-      }
-    }
-
-    if (session.tabId === null) {
-      const tab = await chrome.tabs.create({ url, active: false });
-      session.tabId = tab.id;
-      await chrome.storage.local.set({ sessions });
-    }
+    session.tabId = await createOrUpdateScrapeTab(sessionId, url, false);
 
     await waitForTabLoad(session.tabId, 15000);
     await sleep(session.platform === 'gmaps' ? 4000 : 2500);
@@ -817,7 +931,7 @@ function setEnrichStatus(done, total, detail) {
 async function scrapePageContact(url) {
   let tabId = null;
   try {
-    const tab = await chrome.tabs.create({ url, active: false });
+    const tab = await createEnrichTab(url);
     tabId = tab.id;
     await waitForTabLoad(tabId, 8000);
     await sleep(500);
@@ -904,7 +1018,7 @@ async function searchDork(qTerm, engine) {
     : 'https://www.bing.com/search?q=' + q;
   let tabId = null;
   try {
-    const tab = await chrome.tabs.create({ url, active: false });
+    const tab = await createEnrichTab(url);
     tabId = tab.id;
     await waitForTabLoad(tabId, 8000);
     await sleep(1000);
