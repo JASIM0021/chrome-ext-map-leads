@@ -52,7 +52,21 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Load saved sessions
   const sessData = await chrome.storage.local.get(['sessions']);
-  renderSessions(sessData.sessions || {});
+  const currentSessions = sessData.sessions || {};
+  let changed = false;
+
+  // Auto-clean any stopped/completed/failed sessions on popup load to avoid stale cards
+  Object.keys(currentSessions).forEach(id => {
+    if (!currentSessions[id].isRunning) {
+      delete currentSessions[id];
+      changed = true;
+    }
+  });
+
+  if (changed) {
+    await chrome.storage.local.set({ sessions: currentSessions });
+  }
+  renderSessions(currentSessions);
 
   // Live storage listener
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -1320,13 +1334,13 @@ function exportLinkedIn(leads) {
 // \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 
 let nbApiKey    = '';
-let nbServerUrl = '';
+let nbServerUrl = 'https://nexbotix.online';
 let nbConnected = false;
 
 async function setupNexBotix() {
   const data = await chrome.storage.local.get(['nb_api_key', 'nb_server_url']);
   nbApiKey    = data.nb_api_key    || '';
-  nbServerUrl = data.nb_server_url || '';
+  nbServerUrl = data.nb_server_url || 'https://nexbotix.online';
 
   if (el('nbApiKeyInput'))    el('nbApiKeyInput').value    = nbApiKey;
   if (el('nbServerUrlInput')) el('nbServerUrlInput').value = nbServerUrl;
