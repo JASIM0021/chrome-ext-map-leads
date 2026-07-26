@@ -43,7 +43,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   setupCampaign();
   setupProgressWindow();
   setupLinkedIn();
+  setupTrustpilot();
   setupNexBotix();
+  setupQuora();
+  setupMedium();
   setupCampaignTypeToggle();
   renderTableFull();
   refreshStats();
@@ -115,6 +118,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     if (changes.liLeads) {
       renderLinkedInTable(changes.liLeads.newValue || []);
+    }
+    if (changes.tpStatus) {
+      handleTrustpilotUpdate(changes.tpStatus.newValue || {});
+    }
+    if (changes.tpLeads) {
+      renderTrustpilotTable(changes.tpLeads.newValue || []);
     }
   });
 });
@@ -275,6 +284,8 @@ function switchTab(tabName) {
   if (btn) btn.classList.add('active');
   if (pane) pane.classList.add('active');
   if (tabName === 'export') updateExportStats();
+  if (tabName === 'quora') fetchQuoraLogs();
+  if (tabName === 'medium') fetchMediumLogs();
 }
 
 // ─── Inputs State Preservation ───────────────────────────────────────────────
@@ -606,9 +617,14 @@ function buildRow(lead, idx) {
   const su = url => { try { return new URL(url).hostname.replace('www.',''); } catch { return url; } };
 
   // Source badge
-  const srcBadge = (lead.platform === 'gmaps' || lead.source === 'google_maps')
-    ? `<span class="src-badge gmaps" title="Google Maps">G</span>`
-    : `<span class="src-badge bing" title="Bing Maps">B</span>`;
+  let srcBadge = `<span class="src-badge bing" title="Bing Maps">B</span>`;
+  if (lead.platform === 'gmaps' || lead.source === 'google_maps') {
+    srcBadge = `<span class="src-badge gmaps" title="Google Maps">G</span>`;
+  } else if (lead.platform === 'trustpilot' || lead.source === 'trustpilot') {
+    srcBadge = `<span class="src-badge trustpilot" style="background:rgba(0,182,122,.2);color:#00b67a;border:1px solid rgba(0,182,122,.4);font-weight:800;padding:1px 5px;border-radius:3px" title="Trustpilot">T</span>`;
+  } else if (lead.platform === 'linkedin' || lead.source === 'linkedin') {
+    srcBadge = `<span class="src-badge linkedin" style="background:rgba(10,102,194,.2);color:#0a66c2;border:1px solid rgba(10,102,194,.4);font-weight:800;padding:1px 5px;border-radius:3px" title="LinkedIn">L</span>`;
+  }
 
   const isChecked = selectedLeadIds.has(String(lead.id)) ? 'checked' : '';
 
@@ -731,14 +747,77 @@ function lines(s) { return s.trim().split('\n').map(x=>x.trim()).filter(Boolean)
 let isEnriching = false;
 
 function setupEnrich() {
+  const chkIncognito = el('chkIncognito');
+  const incognitoText = el('incognitoText');
+
+  if (chkIncognito) {
+    // Load saved preference, defaulting to true to protect search history
+    chrome.storage.local.get(['enrichIncognito'], (res) => {
+      chkIncognito.checked = res.enrichIncognito !== false;
+      chrome.storage.local.set({ enrichIncognito: chkIncognito.checked });
+    });
+
+    // Check if allowed in extension details page
+    chrome.extension.isAllowedIncognitoAccess((isAllowed) => {
+      if (!isAllowed) {
+        if (incognitoText) {
+          incognitoText.innerHTML = 'Incognito <span style="color:#f59e0b;font-size:8px;font-weight:bold;">(Allow in Details)</span>';
+        }
+      } else {
+        if (incognitoText) {
+          incognitoText.innerHTML = 'Incognito 🕶️';
+        }
+      }
+    });
+
+    chkIncognito.addEventListener('change', () => {
+      chrome.storage.local.set({ enrichIncognito: chkIncognito.checked });
+      if (chkIncognito.checked) {
+        chrome.extension.isAllowedIncognitoAccess((isAllowed) => {
+          if (!isAllowed) {
+            alert("Incognito mode requested!\n\nTo allow private window searches, please:\n1. Right-click the extension icon -> Manage Extension\n2. Scroll down and enable 'Allow in Incognito'.\n\nUntil allowed, the extension will fall back to normal browser windows.");
+          }
+        });
+      }
+    });
+  }
+
   el('btnEnrich')?.addEventListener('click', () => {
     if (allLeads.length === 0) { alert('No leads to enrich. Extract some first.'); return; }
-    const missing = allLeads.filter(l => !l.email || !l.phone).length;
-    if (!missing) { alert('All leads already have email & phone!'); return; }
-    if (!confirm(`Enrich ${missing} leads with missing data?\n\nThis will:\n• Scrape business websites for email/phone\n• Search Google & Bing for contact info\n\nTabs will open in the background.`)) return;
+    
+    // Check selection
+    let targetLeads = allLeads;
+    let usingSelection = false;
+    if (selectedLeadIds.size > 0) {
+      const selectedSet = new Set(selectedLeadIds);
+      targetLeads = allLeads.filter(l => selectedSet.has(String(l.id)));
+      usingSelection = true;
+    }
+
+    const missing = targetLeads.filter(l => !l.email || !l.phone).length;
+    if (!missing) {
+      if (usingSelection) {
+        alert('All selected leads already have email & phone!');
+      } else {
+        alert('All leads already have email & phone!');
+      }
+      return;
+    }
+
+    const confirmMsg = usingSelection
+      ? `Enrich ${missing} selected leads with missing data?\n\nThis will:\n• Scrape business websites for email/phone\n• Search Google & Bing for contact info\n\nTabs will open in the background.`
+      : `Enrich ${missing} leads with missing data?\n\nThis will:\n• Scrape business websites for email/phone\n• Search Google & Bing for contact info\n\nTabs will open in the background.`;
+
+    if (!confirm(confirmMsg)) return;
+    
     isEnriching = true;
     const threads = parseInt(el('enrichThreads')?.value || '3');
-    chrome.runtime.sendMessage({ action: 'startEnrich', threads: threads });
+    chrome.runtime.sendMessage({ 
+      action: 'startEnrich', 
+      targetKey: 'leads',
+      targetIds: usingSelection ? Array.from(selectedLeadIds) : null,
+      threads: threads 
+    });
     el('btnEnrich').style.display = 'none';
     el('btnStopEnrich').style.display = 'inline-flex';
     el('enrichBar').style.display = 'block';
@@ -1209,14 +1288,40 @@ function setupLinkedIn() {
   btnEnrich?.addEventListener('click', async () => {
     const { liLeads } = await chrome.storage.local.get('liLeads');
     if (!liLeads || !liLeads.length) return alert('No leads to enrich.');
-    const missing = liLeads.filter(l => !l.email || !l.phone).length;
-    if (!missing) return alert('All profiles already have email & phone!');
-    if (!confirm(`Enrich ${missing} LinkedIn profiles with missing data?\n\nThis will search Google & Bing for their contact info.`)) return;
+
+    const sel = Array.from(document.querySelectorAll('.li-row-chk:checked')).map(cb => cb.value);
+    let targetLeads = liLeads;
+    let usingSelection = false;
+    if (sel.length > 0) {
+      targetLeads = liLeads.filter(l => sel.includes(l.id));
+      usingSelection = true;
+    }
+
+    const missing = targetLeads.filter(l => !l.email || !l.phone).length;
+    if (!missing) {
+      if (usingSelection) {
+        alert('All selected LinkedIn profiles already have email & phone!');
+      } else {
+        alert('All profiles already have email & phone!');
+      }
+      return;
+    }
+
+    const confirmMsg = usingSelection
+      ? `Enrich the ${missing} selected LinkedIn profiles with missing data?\n\nThis will search Google & Bing for their contact info.`
+      : `Enrich ${missing} LinkedIn profiles with missing data?\n\nThis will search Google & Bing for their contact info.`;
+
+    if (!confirm(confirmMsg)) return;
     
     // Start enrichment targeting liLeads
     isEnriching = true;
     const threads = parseInt(el('enrichThreadsLinkedIn')?.value || '3');
-    chrome.runtime.sendMessage({ action: 'startEnrich', targetKey: 'liLeads', threads: threads });
+    chrome.runtime.sendMessage({ 
+      action: 'startEnrich', 
+      targetKey: 'liLeads', 
+      targetIds: usingSelection ? sel : null,
+      threads: threads 
+    });
     btnEnrich.style.display = 'none';
   });
 
@@ -1329,6 +1434,227 @@ function exportLinkedIn(leads) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+// ─── TRUSTPILOT TAB ──────────────────────────────────────────────────────────
+
+function setupTrustpilot() {
+  const btnStart  = el('btnStartTrustpilot');
+  const btnStop   = el('btnStopTrustpilot');
+  const btnExport = el('btnExportTrustpilot');
+  const btnEnrich = el('btnEnrichTrustpilot');
+  const tpCheckAll= el('tpCheckAll');
+  const btnDelSel = el('btnTpDelSel');
+  const tpSearch  = el('tpSearch');
+
+  chrome.storage.local.get(['tpStatus', 'tpLeads'], (data) => {
+    handleTrustpilotUpdate(data.tpStatus || {});
+    renderTrustpilotTable(data.tpLeads || []);
+  });
+
+  el('btnGotoResultsFromTp')?.addEventListener('click', () => switchTab('results'));
+
+  btnStart?.addEventListener('click', () => {
+    if (!requireNbApiKey()) return;
+    const kw  = el('tpKeyword').value.trim();
+    const loc = el('tpLocation').value.trim();
+    if (!kw && !loc) { alert('Enter a keyword, location, or Trustpilot search URL.'); return; }
+
+    const limit = parseInt(el('tpLimit').value, 10) || 0;
+
+    let searchUrl = '';
+    if (kw.startsWith('http://') || kw.startsWith('https://')) {
+      searchUrl = kw;
+    } else {
+      const queryStr = (kw + ' ' + loc).trim();
+      searchUrl = `https://www.trustpilot.com/search?experiment=semantic_search_enabled&query=${encodeURIComponent(queryStr)}`;
+    }
+
+    chrome.runtime.sendMessage({
+      action: 'startTrustpilotMain',
+      url: searchUrl,
+      limit: limit
+    });
+  });
+
+  btnStop?.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ action: 'stopTrustpilotMain' });
+  });
+
+  btnEnrich?.addEventListener('click', async () => {
+    const { tpLeads } = await chrome.storage.local.get('tpLeads');
+    if (!tpLeads || !tpLeads.length) return alert('No Trustpilot leads to enrich.');
+    const missing = tpLeads.filter(l => !l.email || !l.phone).length;
+    if (!missing) return alert('All leads already have email & phone!');
+    if (!confirm(`Enrich ${missing} Trustpilot business leads with missing data?\n\nThis will search Google & Bing for their emails & phone numbers.`)) return;
+    
+    isEnriching = true;
+    const threads = parseInt(el('enrichThreadsTrustpilot')?.value || '3');
+    chrome.runtime.sendMessage({ action: 'startEnrich', targetKey: 'tpLeads', threads: threads });
+    btnEnrich.style.display = 'none';
+  });
+
+  btnExport?.addEventListener('click', async () => {
+    const { tpLeads } = await chrome.storage.local.get('tpLeads');
+    if (!tpLeads || !tpLeads.length) return alert('No Trustpilot data to export.');
+    exportTrustpilot(tpLeads);
+  });
+
+  const btnSync = el('btnSyncTrustpilot');
+  btnSync?.addEventListener('click', async () => {
+    if (!requireNbApiKey()) return;
+    const { tpLeads } = await chrome.storage.local.get('tpLeads');
+    if (!tpLeads || !tpLeads.length) return alert('No Trustpilot leads to sync.');
+    
+    const sel = Array.from(document.querySelectorAll('.tp-row-chk:checked')).map(cb => cb.value);
+    let toSync = tpLeads;
+    if (sel.length > 0) {
+      toSync = tpLeads.filter(l => sel.includes(l.trustpilotUrl || l.website || l.name));
+    }
+
+    btnSync.disabled = true;
+    btnSync.textContent = 'Syncing...';
+
+    try {
+      const items = toSync.map(l => ({
+        name:     l.name     || '',
+        phone:    l.phone    || '',
+        address:  l.address  || '',
+        website:  l.website  || '',
+        category: l.category || '',
+        rating:   String(l.rating   || ''),
+        reviews:  String(l.reviews  || ''),
+        email:    l.email    || '',
+        keyword:  l.keyword  || '',
+        platform: 'trustpilot',
+      }));
+
+      const res = await fetch(`${nbServerUrl}/api/leads/ingest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': nbApiKey },
+        body: JSON.stringify({ leads: items })
+      });
+
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success) {
+          const ins = json.inserted || 0;
+          const upd = json.updated || 0;
+          alert(`Successfully synced ${toSync.length} Trustpilot leads to NexBotix Lead Management!\n\n• New leads: ${ins}\n• Updated leads: ${upd}`);
+          if (json.data) nbRenderStats(json.data);
+        } else {
+          alert('Failed to sync leads: ' + (json.error || 'Unknown error'));
+        }
+      } else {
+        alert(`Failed to sync leads: Server returned ${res.status}`);
+      }
+    } catch (err) {
+      alert('Failed to sync: ' + err.message);
+    } finally {
+      btnSync.disabled = false;
+      btnSync.textContent = 'Sync to NexBotix';
+    }
+  });
+
+  // Bulk Delete
+  tpCheckAll?.addEventListener('change', (e) => {
+    const isChecked = e.target.checked;
+    document.querySelectorAll('.tp-row-chk').forEach(cb => cb.checked = isChecked);
+  });
+
+  btnDelSel?.addEventListener('click', async () => {
+    const sel = Array.from(document.querySelectorAll('.tp-row-chk:checked')).map(cb => cb.value);
+    if (!sel.length) return alert('Select rows to delete.');
+    if (!confirm(`Delete ${sel.length} selected leads?`)) return;
+    
+    const { tpLeads } = await chrome.storage.local.get('tpLeads');
+    const remaining = (tpLeads || []).filter(l => !sel.includes(l.trustpilotUrl || l.website || l.name));
+    await chrome.storage.local.set({ tpLeads: remaining });
+    if (tpCheckAll) tpCheckAll.checked = false;
+  });
+
+  tpSearch?.addEventListener('input', (e) => {
+    chrome.storage.local.get('tpLeads', (d) => {
+      renderTrustpilotTable(d.tpLeads || [], e.target.value);
+    });
+  });
+}
+
+function handleTrustpilotUpdate(s) {
+  const row    = el('tpStatusRow');
+  const numColl= el('tpCollectedNum');
+  const msgEl  = el('tpMsg');
+
+  if (row) row.style.display = s.status ? 'flex' : 'none';
+  if (numColl) numColl.textContent = s.collected || 0;
+  if (msgEl)   msgEl.textContent   = s.message || '';
+
+  if (s.status === 'running') {
+    if (el('btnStartTrustpilot')) el('btnStartTrustpilot').style.display = 'none';
+    if (el('btnStopTrustpilot'))  el('btnStopTrustpilot').style.display = 'inline-flex';
+  } else {
+    if (el('btnStartTrustpilot')) el('btnStartTrustpilot').style.display = 'inline-flex';
+    if (el('btnStopTrustpilot'))  el('btnStopTrustpilot').style.display = 'none';
+  }
+}
+
+function renderTrustpilotTable(leads, filterQuery = '') {
+  const wrap  = el('tpResultsWrap');
+  const empty = el('tpEmpty');
+  const count = el('tpResultCount');
+  const tbody = el('tpTbody');
+
+  if (!leads || !leads.length) {
+    if (wrap) wrap.style.display = 'none';
+    if (empty) empty.style.display = 'block';
+    return;
+  }
+
+  if (wrap) wrap.style.display = 'block';
+  if (empty) empty.style.display = 'none';
+
+  let displayLeads = leads;
+  if (filterQuery.trim()) {
+    const q = filterQuery.toLowerCase();
+    displayLeads = leads.filter(l => 
+      (l.name || '').toLowerCase().includes(q) ||
+      (l.website || '').toLowerCase().includes(q) ||
+      (l.category || '').toLowerCase().includes(q) ||
+      (l.address || '').toLowerCase().includes(q) ||
+      (l.email || '').toLowerCase().includes(q)
+    );
+  }
+
+  if (count) count.textContent = `${displayLeads.length} leads`;
+  if (!tbody) return;
+
+  tbody.innerHTML = displayLeads.map((l, i) => {
+    const id = l.trustpilotUrl || l.website || l.name || String(i);
+    return `
+      <tr>
+        <td class="tc"><input type="checkbox" class="tp-row-chk" value="${id}"></td>
+        <td title="${l.name || ''}"><b>${l.name || ''}</b></td>
+        <td title="${l.website || ''}">${l.website ? `<a href="${l.website}" target="_blank" style="color:#00b67a">${l.website} ↗</a>` : ''}</td>
+        <td>${l.rating ? `⭐ ${l.rating}` : '<span style="color:#6e7681">0.0</span>'}</td>
+        <td>${l.reviews != null ? l.reviews : 0}</td>
+        <td title="${l.category || ''}">${l.category || ''}</td>
+        <td title="${l.address || ''}">${l.address || ''}</td>
+        <td>${l.email ? `✓ ${l.email}` : '<span style="color:#6e7681">-</span>'}</td>
+        <td>${l.phone ? `✓ ${l.phone}` : '<span style="color:#6e7681">-</span>'}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function exportTrustpilot(leads) {
+  const rows = ['Company Name,Website,Rating,Reviews,Category,Location,Email,Phone,Trustpilot URL'];
+  leads.forEach(l => {
+    rows.push(`"${(l.name||'').replace(/"/g,'""')}","${(l.website||'').replace(/"/g,'""')}","${l.rating||'0.0'}","${l.reviews||'0'}","${(l.category||'').replace(/"/g,'""')}","${(l.address||'').replace(/"/g,'""')}","${l.email||''}","${l.phone||''}","${l.trustpilotUrl||''}"`);
+  });
+  const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = 'trustpilot_leads.csv'; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 // \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
 // \u2500\u2500 NexBotix Integration \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
 // \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
@@ -1355,18 +1681,30 @@ async function setupNexBotix() {
   el('btnNbRefresh')?.addEventListener('click', () => nbFetchStats());
 
   async function performNbSync(btnId) {
-    if (!allLeads || allLeads.length === 0) {
+    const { leads, liLeads, tpLeads } = await chrome.storage.local.get(['leads', 'liLeads', 'tpLeads']);
+    const combinedLeads = [
+      ...(allLeads || leads || []),
+      ...(liLeads || []),
+      ...(tpLeads || [])
+    ];
+
+    if (!combinedLeads || combinedLeads.length === 0) {
       alert('No leads to sync. Scrape some listings first.');
       return;
     }
 
-    const selectedCbs = document.querySelectorAll('.row-ck:checked');
+    const selectedCbs = document.querySelectorAll('input[type="checkbox"]:checked:not(#checkAll):not(#liCheckAll):not(#tpCheckAll)');
     let leadsToSync = [];
     if (selectedCbs.length > 0) {
-      const selectedIds = new Set(Array.from(selectedCbs).map(cb => String(cb.dataset.id)));
-      leadsToSync = allLeads.filter(l => selectedIds.has(String(l.id)));
+      const selectedVals = new Set(Array.from(selectedCbs).map(cb => String(cb.value || cb.dataset?.id)));
+      leadsToSync = combinedLeads.filter(l => 
+        selectedVals.has(String(l.id)) || 
+        selectedVals.has(String(l.trustpilotUrl)) || 
+        selectedVals.has(String(l.website)) || 
+        selectedVals.has(String(l.name))
+      );
     } else {
-      leadsToSync = allLeads;
+      leadsToSync = combinedLeads;
     }
 
     if (leadsToSync.length === 0) {
@@ -1453,6 +1791,7 @@ async function nbFetchStats() {
     nbRenderStatus(false);
   }
   updateCampNbBanner();
+  checkQuoraSubscription();
 }
 
 function nbRenderStatus(connected) {
@@ -1635,4 +1974,589 @@ function updateCampNbBanner() {
   if (!warn || !conn) return;
   warn.style.display = nbConnected ? 'none'  : 'block';
   conn.style.display = nbConnected ? 'block' : 'none';
+}
+
+// ─── Quora Backlink Automation ────────────────────────────────────────────────
+let quoraBase64Image = '';
+
+async function setupQuora() {
+  const saved = await chrome.storage.local.get([
+    'quora_backlink_url',
+    'quora_auto_target_blog',
+    'quora_image_name',
+    'quora_image_base64',
+    'quora_auto_generate_image',
+    'quora_schedule',
+    'quora_max_per_day'
+  ]);
+  
+  if (saved.quora_backlink_url && el('quoraBacklinkUrl')) {
+    el('quoraBacklinkUrl').value = saved.quora_backlink_url;
+  }
+  if (el('quoraAutoTargetBlog')) {
+    el('quoraAutoTargetBlog').checked = !!saved.quora_auto_target_blog;
+    if (saved.quora_auto_target_blog && el('quoraBacklinkUrl')) {
+      el('quoraBacklinkUrl').disabled = true;
+      el('quoraBacklinkUrl').placeholder = 'Auto-targeting latest SEO blog post...';
+    }
+  }
+  if (saved.quora_image_name && el('quoraImageName')) {
+    el('quoraImageName').textContent = saved.quora_image_name;
+  }
+  if (saved.quora_image_base64) {
+    quoraBase64Image = saved.quora_image_base64;
+  }
+  if (el('quoraAutoGenerateImage')) {
+    el('quoraAutoGenerateImage').checked = !!saved.quora_auto_generate_image;
+  }
+  if (el('quoraSchedule')) {
+    el('quoraSchedule').value = saved.quora_schedule || 'manual';
+  }
+  if (el('quoraMaxPerDay')) {
+    el('quoraMaxPerDay').value = saved.quora_max_per_day || 3;
+  }
+
+  // Check subscription plan on init
+  checkQuoraSubscription();
+
+  el('quoraBacklinkUrl')?.addEventListener('input', (e) => {
+    chrome.storage.local.set({ quora_backlink_url: e.target.value });
+  });
+
+  el('quoraAutoTargetBlog')?.addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    chrome.storage.local.set({ quora_auto_target_blog: checked });
+    if (el('quoraBacklinkUrl')) {
+      el('quoraBacklinkUrl').disabled = checked;
+      el('quoraBacklinkUrl').placeholder = checked ? 'Auto-targeting latest SEO blog post...' : 'e.g. https://nexbotix.online';
+    }
+  });
+
+  el('quoraAutoGenerateImage')?.addEventListener('change', (e) => {
+    chrome.storage.local.set({ quora_auto_generate_image: e.target.checked });
+  });
+
+  el('quoraSchedule')?.addEventListener('change', (e) => {
+    const schedule = e.target.value;
+    chrome.storage.local.set({ quora_schedule: schedule });
+    chrome.runtime.sendMessage({ action: 'updateQuoraSchedule', schedule });
+  });
+
+  el('quoraMaxPerDay')?.addEventListener('input', (e) => {
+    let val = parseInt(e.target.value, 10);
+    if (isNaN(val) || val < 1) val = 1;
+    if (val > 3) val = 3;
+    e.target.value = val;
+    chrome.storage.local.set({ quora_max_per_day: val });
+  });
+
+  el('btnQuoraUpload')?.addEventListener('click', () => {
+    el('quoraImage')?.click();
+  });
+
+  el('quoraImage')?.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    if (el('quoraImageName')) {
+      el('quoraImageName').textContent = file.name;
+    }
+    chrome.storage.local.set({ quora_image_name: file.name });
+
+    const reader = new FileReader();
+    reader.onload = function(evt) {
+      quoraBase64Image = evt.target.result;
+      chrome.storage.local.set({ quora_image_base64: quoraBase64Image });
+    };
+    reader.readAsDataURL(file);
+  });
+
+  el('btnStartQuora')?.addEventListener('click', async () => {
+    const backlinkUrl = (el('quoraBacklinkUrl')?.value || '').trim();
+    const autoGenImage = !!el('quoraAutoGenerateImage')?.checked;
+    const autoTargetBlog = !!el('quoraAutoTargetBlog')?.checked;
+    
+    if (!backlinkUrl && !autoTargetBlog) {
+      alert('Please provide a Target Backlink URL or check "Auto-target latest generated blog post".');
+      return;
+    }
+
+    const statusEl = el('quoraStatus');
+    const startBtn = el('btnStartQuora');
+
+    if (statusEl) {
+      statusEl.style.display = 'block';
+      statusEl.style.background = 'rgba(124,58,237,0.1)';
+      statusEl.style.color = '#a78bfa';
+      statusEl.style.borderColor = 'rgba(124,58,237,0.2)';
+      statusEl.textContent = 'Launching browser and starting Quora automation... Please wait.';
+    }
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.textContent = 'Automating...';
+    }
+
+    chrome.runtime.sendMessage({
+      action: 'startQuora',
+      backlinkUrl,
+      image: quoraBase64Image,
+      autoGenImage
+    }, (res) => {
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = 'Start Quora Automation';
+      }
+
+      if (chrome.runtime.lastError) {
+        if (statusEl) {
+          statusEl.style.background = 'rgba(239,68,68,0.1)';
+          statusEl.style.color = '#f87171';
+          statusEl.style.borderColor = 'rgba(239,68,68,0.2)';
+          statusEl.textContent = 'Error: ' + chrome.runtime.lastError.message;
+        }
+      } else if (res && res.ok) {
+        if (statusEl) {
+          statusEl.style.background = 'rgba(16,185,129,0.1)';
+          statusEl.style.color = '#34d399';
+          statusEl.style.borderColor = 'rgba(16,185,129,0.2)';
+          statusEl.innerHTML = `Success! Answer posted successfully.<br><a href="${res.postUrl}" target="_blank" style="color:#34d399;text-decoration:underline;word-break:break-all;">${res.postUrl}</a>`;
+        }
+        fetchQuoraLogs();
+      } else {
+        if (statusEl) {
+          statusEl.style.background = 'rgba(239,68,68,0.1)';
+          statusEl.style.color = '#f87171';
+          statusEl.style.borderColor = 'rgba(239,68,68,0.2)';
+          statusEl.textContent = 'Error: ' + (res ? res.error : 'Unknown error occurred.');
+        }
+      }
+    });
+  });
+
+  el('btnRefreshQuoraLogs')?.addEventListener('click', fetchQuoraLogs);
+
+  const savedTab = await chrome.storage.local.get(['activeTab']);
+  if (savedTab.activeTab === 'quora') {
+    fetchQuoraLogs();
+  }
+}
+
+async function fetchQuoraLogs() {
+  const tbody = el('quoraLogsBody');
+  if (!tbody) return;
+
+  const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+  const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+  const apiKey = storage.nb_api_key;
+
+  if (!apiKey) {
+    tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#ef4444;">NexBotix API Key not found. Please set it in NexBotix tab.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#94a3b8;">Loading history...</td></tr>`;
+
+  try {
+    const res = await fetch(`${serverUrl}/api/v1/quora/logs`, {
+      headers: { 'X-API-Key': apiKey }
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const json = await res.json();
+    if (json.success && json.data) {
+      if (json.data.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#64748b;">No history logs found</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = json.data.map(log => {
+        const dateStr = new Date(log.createdAt).toLocaleDateString();
+        const statusColor = log.status === 'success' ? '#10b981' : '#ef4444';
+        const linkHtml = log.postUrl 
+          ? `<a href="${log.postUrl}" target="_blank" style="color:#a78bfa;text-decoration:underline;">View Link</a>`
+          : (log.errorMsg ? `<span title="${log.errorMsg}" style="color:#ef4444;cursor:help;">Hover for Error</span>` : '-');
+          
+        return `
+          <tr style="border-bottom:1px solid #1e293b;">
+            <td style="padding:8px 10px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${log.question}">${log.question}</td>
+            <td style="padding:8px 10px;color:${statusColor};font-weight:600;">${log.status.toUpperCase()}</td>
+            <td style="padding:8px 10px;">${linkHtml}</td>
+          </tr>
+        `;
+      }).join('');
+    } else {
+      tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#ef4444;">Failed to fetch history</td></tr>`;
+    }
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#ef4444;">Error: ${err.message}</td></tr>`;
+  }
+}
+
+async function checkQuoraSubscription() {
+  const noticeEl = el('quoraPlanNotice');
+  if (!noticeEl) return;
+
+  const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+  const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+  const apiKey = storage.nb_api_key;
+
+  if (!apiKey) {
+    noticeEl.style.display = 'flex';
+    noticeEl.style.background = 'rgba(239,68,68,0.1)';
+    noticeEl.style.color = '#f87171';
+    noticeEl.style.borderColor = 'rgba(239,68,68,0.2)';
+    noticeEl.innerHTML = `❌ NexBotix API Key required to check plan.`;
+    return;
+  }
+
+  try {
+    const res = await fetch(`${serverUrl}/api/v1/quora/logs`, {
+      headers: { 'X-API-Key': apiKey }
+    });
+    
+    if (res.status === 403) {
+      const json = await res.json().catch(() => ({}));
+      if (json.error === 'service_not_active') {
+        noticeEl.style.display = 'flex';
+        noticeEl.style.background = 'rgba(239,68,68,0.1)';
+        noticeEl.style.color = '#f87171';
+        noticeEl.style.borderColor = 'rgba(239,68,68,0.2)';
+        noticeEl.innerHTML = `❌ Requires Quora Pro Plan ($99/mo). <a href="https://nexbotix.online/pricing" target="_blank" style="color:#fca5a5;text-decoration:underline;">Upgrade here</a>`;
+        
+        const btnStart = el('btnStartQuora');
+        if (btnStart) {
+          btnStart.disabled = true;
+          btnStart.textContent = 'Upgrade Plan to Automate';
+          btnStart.style.background = '#475569';
+        }
+        return;
+      }
+    }
+
+    // Subscribed or active!
+    noticeEl.style.display = 'flex';
+    noticeEl.style.background = 'rgba(34,197,94,0.1)';
+    noticeEl.style.color = '#4ade80';
+    noticeEl.style.borderColor = 'rgba(34,197,94,0.2)';
+    noticeEl.innerHTML = `✅ Quora Pro Plan Active ($99/mo)`;
+    
+    const btnStart = el('btnStartQuora');
+    if (btnStart) {
+      btnStart.disabled = false;
+      btnStart.textContent = 'Start Quora Automation';
+      btnStart.style.background = 'linear-gradient(135deg,#7c3aed,#6d28d9)';
+    }
+  } catch (e) {
+    noticeEl.style.display = 'flex';
+    noticeEl.style.background = 'rgba(239,68,68,0.1)';
+    noticeEl.style.color = '#f87171';
+    noticeEl.style.borderColor = 'rgba(239,68,68,0.2)';
+    noticeEl.innerHTML = `⚠️ Plan verification failed (connection error).`;
+  }
+}
+
+// ─── Medium Backlink Automation ───────────────────────────────────────────────
+let mediumBase64Image = '';
+
+async function setupMedium() {
+  const saved = await chrome.storage.local.get([
+    'medium_backlink_url',
+    'medium_auto_target_blog',
+    'medium_topic',
+    'medium_image_name',
+    'medium_image_base64',
+    'medium_auto_generate_image',
+    'medium_schedule',
+    'medium_max_per_day'
+  ]);
+
+  if (saved.medium_backlink_url && el('mediumBacklinkUrl')) {
+    el('mediumBacklinkUrl').value = saved.medium_backlink_url;
+  }
+  if (el('mediumAutoTargetBlog')) {
+    el('mediumAutoTargetBlog').checked = !!saved.medium_auto_target_blog;
+    if (saved.medium_auto_target_blog && el('mediumBacklinkUrl')) {
+      el('mediumBacklinkUrl').disabled = true;
+      el('mediumBacklinkUrl').placeholder = 'Auto-targeting latest SEO blog post...';
+    }
+  }
+  if (saved.medium_topic && el('mediumTopic')) {
+    el('mediumTopic').value = saved.medium_topic;
+  }
+  if (saved.medium_image_name && el('mediumImageName')) {
+    el('mediumImageName').textContent = saved.medium_image_name;
+  }
+  if (saved.medium_image_base64) {
+    mediumBase64Image = saved.medium_image_base64;
+  }
+  if (el('mediumAutoGenerateImage')) {
+    el('mediumAutoGenerateImage').checked = !!saved.medium_auto_generate_image;
+  }
+  if (el('mediumSchedule')) {
+    el('mediumSchedule').value = saved.medium_schedule || 'manual';
+  }
+  if (el('mediumMaxPerDay')) {
+    el('mediumMaxPerDay').value = saved.medium_max_per_day || 3;
+  }
+
+  checkMediumSubscription();
+
+  el('mediumBacklinkUrl')?.addEventListener('input', (e) => {
+    chrome.storage.local.set({ medium_backlink_url: e.target.value });
+  });
+
+  el('mediumAutoTargetBlog')?.addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    chrome.storage.local.set({ medium_auto_target_blog: checked });
+    if (el('mediumBacklinkUrl')) {
+      el('mediumBacklinkUrl').disabled = checked;
+      el('mediumBacklinkUrl').placeholder = checked ? 'Auto-targeting latest SEO blog post...' : 'e.g. https://nexbotix.online';
+    }
+  });
+
+  el('mediumTopic')?.addEventListener('input', (e) => {
+    chrome.storage.local.set({ medium_topic: e.target.value });
+  });
+
+  el('mediumAutoGenerateImage')?.addEventListener('change', (e) => {
+    chrome.storage.local.set({ medium_auto_generate_image: e.target.checked });
+  });
+
+  el('mediumSchedule')?.addEventListener('change', (e) => {
+    const schedule = e.target.value;
+    chrome.storage.local.set({ medium_schedule: schedule });
+    chrome.runtime.sendMessage({ action: 'updateMediumSchedule', schedule });
+  });
+
+  el('mediumMaxPerDay')?.addEventListener('input', (e) => {
+    let val = parseInt(e.target.value, 10);
+    if (isNaN(val) || val < 1) val = 1;
+    if (val > 3) val = 3;
+    e.target.value = val;
+    chrome.storage.local.set({ medium_max_per_day: val });
+  });
+
+  el('btnMediumUpload')?.addEventListener('click', () => {
+    el('mediumImage')?.click();
+  });
+
+  el('mediumImage')?.addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    if (el('mediumImageName')) {
+      el('mediumImageName').textContent = file.name;
+    }
+    chrome.storage.local.set({ medium_image_name: file.name });
+
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      mediumBase64Image = evt.target.result;
+      chrome.storage.local.set({ medium_image_base64: mediumBase64Image });
+    };
+    reader.readAsDataURL(file);
+  });
+
+  el('btnStartMedium')?.addEventListener('click', async () => {
+    let backlinkUrl = '';
+    const autoGenImage = el('mediumAutoGenerateImage')?.checked || false;
+
+    if (el('mediumAutoTargetBlog')?.checked) {
+      const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+      const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+      const apiKey = storage.nb_api_key;
+      if (!apiKey) {
+        alert('API Key is required to fetch latest blog post URL.');
+        return;
+      }
+      try {
+        const res = await fetch(`${serverUrl}/api/v1/quora/latest-blog-post`, {
+          headers: { 'X-API-Key': apiKey }
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const json = await res.json();
+        if (json.success && json.data && json.data.postUrl) {
+          backlinkUrl = json.data.postUrl;
+        } else {
+          throw new Error('No published blog posts found. Please publish a blog first.');
+        }
+      } catch (e) {
+        alert('Failed to get latest blog post URL: ' + e.message);
+        return;
+      }
+    } else {
+      backlinkUrl = el('mediumBacklinkUrl')?.value.trim() || '';
+      if (!backlinkUrl) {
+        alert('Please enter a target backlink URL.');
+        return;
+      }
+    }
+
+    const statusEl = el('mediumStatus');
+    const startBtn = el('btnStartMedium');
+
+    if (statusEl) {
+      statusEl.style.display = 'block';
+      statusEl.style.background = 'rgba(16,185,129,0.1)';
+      statusEl.style.color = '#34d399';
+      statusEl.style.borderColor = 'rgba(16,185,129,0.2)';
+      statusEl.textContent = 'Launching browser and starting Medium automation... Please wait.';
+    }
+    if (startBtn) {
+      startBtn.disabled = true;
+      startBtn.textContent = 'Automating...';
+    }
+
+    chrome.runtime.sendMessage({
+      action: 'startMedium',
+      backlinkUrl,
+      image: mediumBase64Image,
+      autoGenImage
+    }, (res) => {
+      if (startBtn) {
+        startBtn.disabled = false;
+        startBtn.textContent = 'Start Medium Automation';
+      }
+
+      if (chrome.runtime.lastError) {
+        if (statusEl) {
+          statusEl.style.background = 'rgba(239,68,68,0.1)';
+          statusEl.style.color = '#f87171';
+          statusEl.style.borderColor = 'rgba(239,68,68,0.2)';
+          statusEl.textContent = 'Error: ' + chrome.runtime.lastError.message;
+        }
+      } else if (res && res.ok) {
+        if (statusEl) {
+          statusEl.style.background = 'rgba(16,185,129,0.1)';
+          statusEl.style.color = '#34d399';
+          statusEl.style.borderColor = 'rgba(16,185,129,0.2)';
+          statusEl.innerHTML = `Success! Story posted successfully.<br><a href="${res.postUrl}" target="_blank" style="color:#34d399;text-decoration:underline;word-break:break-all;">${res.postUrl}</a>`;
+        }
+        fetchMediumLogs();
+      } else {
+        if (statusEl) {
+          statusEl.style.background = 'rgba(239,68,68,0.1)';
+          statusEl.style.color = '#f87171';
+          statusEl.style.borderColor = 'rgba(239,68,68,0.2)';
+          statusEl.textContent = 'Error: ' + (res ? res.error : 'Unknown error occurred.');
+        }
+      }
+    });
+  });
+
+  el('btnRefreshMediumLogs')?.addEventListener('click', fetchMediumLogs);
+
+  const savedTab = await chrome.storage.local.get(['activeTab']);
+  if (savedTab.activeTab === 'medium') {
+    fetchMediumLogs();
+  }
+}
+
+async function fetchMediumLogs() {
+  const tbody = el('mediumLogsBody');
+  if (!tbody) return;
+
+  const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+  const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+  const apiKey = storage.nb_api_key;
+
+  if (!apiKey) {
+    tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#ef4444;">NexBotix API Key not found. Please set it in NexBotix tab.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#94a3b8;">Loading history...</td></tr>`;
+
+  try {
+    const res = await fetch(`${serverUrl}/api/v1/medium/logs`, {
+      headers: { 'X-API-Key': apiKey }
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const json = await res.json();
+    if (json.success && json.data) {
+      if (json.data.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#64748b;">No history logs found</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = json.data.map(log => {
+        const dateStr = new Date(log.createdAt).toLocaleDateString();
+        const statusColor = log.status === 'success' ? '#10b981' : '#ef4444';
+        const linkHtml = log.postUrl 
+          ? `<a href="${log.postUrl}" target="_blank" style="color:#10b981;text-decoration:underline;">View Link</a>`
+          : (log.errorMsg ? `<span title="${log.errorMsg}" style="color:#ef4444;cursor:help;">Hover for Error</span>` : '-');
+          
+        return `
+          <tr style="border-bottom:1px solid #1e293b;">
+            <td style="padding:8px 10px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${log.title}">${log.title}</td>
+            <td style="padding:8px 10px;color:${statusColor};font-weight:600;">${log.status.toUpperCase()}</td>
+            <td style="padding:8px 10px;">${linkHtml}</td>
+          </tr>
+        `;
+      }).join('');
+    } else {
+      tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#ef4444;">Failed to fetch history</td></tr>`;
+    }
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="3" style="text-align:center;padding:12px;color:#ef4444;">Error: ${err.message}</td></tr>`;
+  }
+}
+
+async function checkMediumSubscription() {
+  const noticeEl = el('mediumPlanNotice');
+  if (!noticeEl) return;
+
+  const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+  const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+  const apiKey = storage.nb_api_key;
+
+  if (!apiKey) {
+    noticeEl.style.display = 'flex';
+    noticeEl.style.background = 'rgba(239,68,68,0.1)';
+    noticeEl.style.color = '#f87171';
+    noticeEl.style.borderColor = 'rgba(239,68,68,0.2)';
+    noticeEl.innerHTML = `❌ NexBotix API Key required to check plan.`;
+    return;
+  }
+
+  try {
+    const res = await fetch(`${serverUrl}/api/v1/medium/logs`, {
+      headers: { 'X-API-Key': apiKey }
+    });
+    
+    if (res.status === 403) {
+      const json = await res.json().catch(() => ({}));
+      if (json.error === 'service_not_active') {
+        noticeEl.style.display = 'flex';
+        noticeEl.style.background = 'rgba(239,68,68,0.1)';
+        noticeEl.style.color = '#f87171';
+        noticeEl.style.borderColor = 'rgba(239,68,68,0.2)';
+        noticeEl.innerHTML = `❌ Requires Medium Pro Plan ($99/mo). <a href="https://nexbotix.online/pricing" target="_blank" style="color:#fca5a5;text-decoration:underline;">Upgrade here</a>`;
+        
+        const btnStart = el('btnStartMedium');
+        if (btnStart) {
+          btnStart.disabled = true;
+          btnStart.textContent = 'Upgrade Plan to Automate';
+          btnStart.style.background = '#475569';
+        }
+        return;
+      }
+    }
+
+    noticeEl.style.display = 'flex';
+    noticeEl.style.background = 'rgba(34,197,94,0.1)';
+    noticeEl.style.color = '#4ade80';
+    noticeEl.style.borderColor = 'rgba(34,197,94,0.2)';
+    noticeEl.innerHTML = `✅ Medium Pro Plan Active ($99/mo)`;
+    
+    const btnStart = el('btnStartMedium');
+    if (btnStart) {
+      btnStart.disabled = false;
+      btnStart.textContent = 'Start Medium Automation';
+      btnStart.style.background = 'linear-gradient(135deg,#059669,#10b981)';
+    }
+  } catch (e) {
+    noticeEl.style.display = 'flex';
+    noticeEl.style.background = 'rgba(239,68,68,0.1)';
+    noticeEl.style.color = '#f87171';
+    noticeEl.style.borderColor = 'rgba(239,68,68,0.2)';
+    noticeEl.innerHTML = `⚠️ Plan verification failed (connection error).`;
+  }
 }

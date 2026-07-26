@@ -96,6 +96,18 @@
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="2" width="20" height="20" rx="4"/><path d="M7 10v7M7 7v.01M12 17v-4c0-1.1.9-2 2-2s2 .9 2 2v4M12 10v7"/></svg>
       LinkedIn
     </button>
+    <button class="tab-btn" data-tab="trustpilot" id="tabTrustpilot">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+      Trustpilot
+    </button>
+    <button class="tab-btn" data-tab="quora" id="tabQuora">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 14h-2v-2h2v2zm0-4h-2V7h2v5z"/></svg>
+      Quora
+    </button>
+    <button class="tab-btn" data-tab="medium" id="tabMedium">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 4h16v16H4zM8 8v8M12 8v8M16 8v8"/></svg>
+      Medium
+    </button>
     <button class="tab-btn" data-tab="nextbotix" id="tabNexBotix">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M8.46 8.46a5 5 0 0 0 0 7.07"/></svg>
       NexBotix <span id="nbStatusDot" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#ef4444;vertical-align:middle;margin-left:3px;"></span>
@@ -185,6 +197,10 @@
           <option value="5">5 Threads</option>
           <option value="10">10 Threads</option>
         </select>
+        <label id="lblIncognito" style="display:inline-flex;align-items:center;gap:4px;font-size:10px;color:#9ca3af;cursor:pointer;vertical-align:middle;margin-right:6px;" title="Run dorks in Incognito mode to protect your personal search history">
+          <input type="checkbox" id="chkIncognito" style="cursor:pointer;accent-color:#a371f7;margin:0;width:12px;height:12px;" />
+          <span id="incognitoText">Incognito 🕶️</span>
+        </label>
         <button id="btnEnrich" class="btn btn-xs btn-enrich" title="Find missing emails & phones from websites and search engines">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
           Enrich
@@ -570,6 +586,271 @@
       <div style="font-size:12px;color:var(--muted)">Search for people on LinkedIn and extract their professional details. Missing emails &amp; phones are automatically enriched from the web.</div>
     </div>
 
+  </div>
+
+  <!-- ══════════ Tab: TRUSTPILOT ══════════ -->
+  <div class="tab-pane" id="tab-trustpilot">
+
+    <!-- Search config -->
+    <div class="li-config" id="tpConfig">
+      <div class="field-label" style="margin-bottom:6px">Trustpilot Search Query / Keyword</div>
+      <div style="display:flex;gap:6px;margin-bottom:12px">
+        <input type="text" id="tpKeyword" class="search-input" placeholder="e.g. Car rental in New York, Software, Agency…" style="flex:1">
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
+        <div>
+          <div class="field-label" style="margin-bottom:4px">Location / City</div>
+          <input type="text" id="tpLocation" class="search-input" placeholder="e.g. New York, London…">
+        </div>
+        <div>
+          <div class="field-label" style="margin-bottom:4px">Limit (Leads)</div>
+          <input type="number" id="tpLimit" class="search-input" placeholder="0 = unlimited" min="0" value="0">
+        </div>
+      </div>
+
+      <!-- Status -->
+      <div class="li-status-row" id="tpStatusRow" style="display:none">
+        <div class="li-stat-pill" id="tpStatCollected"><span class="li-stat-num" id="tpCollectedNum">0</span><span class="li-stat-lbl">Collected</span></div>
+        <div class="li-stat-pill"><span class="li-stat-num" id="tpEnrichedNum">0</span><span class="li-stat-lbl">Enriched</span></div>
+      </div>
+      <div class="li-msg" id="tpMsg"></div>
+
+      <div class="btn-row">
+        <button id="btnStartTrustpilot" class="btn btn-start" style="background:#00b67a;border-color:#00b67a">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          Search &amp; Extract
+        </button>
+        <button id="btnStopTrustpilot" class="btn btn-danger" style="display:none">⏹ Stop</button>
+        <select id="enrichThreadsTrustpilot" class="input btn-xs" style="width:75px;height:24px;padding:2px 4px;font-size:10px;background:#0d1117;border:1px solid rgba(0,182,122,.3);color:#00b67a;border-radius:4px;display:inline-block;vertical-align:middle;margin-right:4px;" title="Concurrent threads (1-10)">
+          <option value="1">1 Thread</option>
+          <option value="2">2 Threads</option>
+          <option value="3" selected>3 Threads</option>
+          <option value="5">5 Threads</option>
+          <option value="10">10 Threads</option>
+        </select>
+        <button id="btnEnrichTrustpilot" class="btn btn-ghost" style="border-color:rgba(0,182,122,.3);color:#00b67a;" title="Enrich missing emails &amp; phones from company domain">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4"/></svg>
+          Enrich
+        </button>
+        <button id="btnExportTrustpilot" class="btn btn-ghost">⬇ Export</button>
+        <button id="btnSyncTrustpilot" class="btn btn-ghost" style="border-color:rgba(124,58,237,.4);color:#a78bfa;" title="Sync Trustpilot leads to NexBotix Lead Management">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m9 9a9 9 0 0 1-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9"/></svg>
+          Sync to NexBotix
+        </button>
+      </div>
+    </div>
+
+    <!-- Single source info banner -->
+    <div style="margin-top:14px;padding:10px 12px;background:rgba(0,182,122,.08);border:1px solid rgba(0,182,122,.25);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <div style="font-size:11px;color:#00b67a;font-weight:500">
+        ⭐ All extracted Trustpilot leads flow directly into your single main <strong>Results</strong> tab.
+      </div>
+      <button id="btnGotoResultsFromTp" class="btn btn-xs btn-ghost" style="border-color:#00b67a;color:#00b67a;white-space:nowrap">
+        View Main Results →
+      </button>
+    </div>
+
+  </div>
+
+  <!-- ════════════ Tab: QUORA ════════════ -->
+  <div class="tab-pane" id="tab-quora">
+    <div class="card">
+      <div class="card-header">
+        <h3>Quora Backlink Automation</h3>
+      </div>
+      <div class="card-body" style="padding-top:8px;">
+        <p style="font-size:11px;color:#cbd5e1;margin-bottom:12px;">
+          Automatically answer suggested questions on Quora to generate high-authority backlinks. NexBotix will search the suggested questions list, pick the top question, call the AI to generate a detailed SEO answer featuring your target backlink, attach an image, and post it.
+        </p>
+
+        <!-- Target Backlink URL -->
+        <div class="form-group" style="margin-bottom:12px;">
+          <label style="display:block;font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:4px;">Target Backlink URL</label>
+          <input type="text" id="quoraBacklinkUrl" placeholder="e.g. https://nexbotix.online" style="width:100%;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;">
+          <div style="font-size:10px;color:var(--muted);margin-top:4px;">NexBotix AI will write a natural, high-quality answer embedding this URL.</div>
+          <div style="margin-top:6px; display:flex; align-items:center; gap:6px;">
+            <input type="checkbox" id="quoraAutoTargetBlog" style="cursor:pointer; width:14px; height:14px;">
+            <label for="quoraAutoTargetBlog" style="font-size:11px;font-weight:600;color:#cbd5e1;cursor:pointer;margin:0;user-select:none;">Auto-target latest generated blog post</label>
+          </div>
+        </div>
+
+        <!-- Auto Generate Image Option -->
+        <div class="form-group" style="margin-bottom:12px; display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="quoraAutoGenerateImage" style="cursor:pointer; width:14px; height:14px;">
+          <label for="quoraAutoGenerateImage" style="font-size:11px;font-weight:600;color:#94a3b8;cursor:pointer;margin:0;user-select:none;">Auto-generate AI Image from Server</label>
+        </div>
+
+        <div class="form-group" style="margin-bottom:14px;">
+          <label style="display:block;font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:4px;">Backlink Image (Optional)</label>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <input type="file" id="quoraImage" accept="image/*" style="display:none;">
+            <button id="btnQuoraUpload" class="btn btn-sm btn-ghost" style="border:1px dashed #475569;font-size:11px;">Select Image File</button>
+            <span id="quoraImageName" style="font-size:11px;color:#64748b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">No file selected</span>
+          </div>
+        </div>
+
+        <!-- Scheduling & Limit Options -->
+        <div style="border-top:1px solid #334155;margin-top:12px;padding-top:12px;margin-bottom:12px;">
+          <label style="display:block;font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:4px;">Automation Schedule</label>
+          <select id="quoraSchedule" style="width:100%;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;margin-bottom:10px;">
+            <option value="manual">Manual (No Schedule)</option>
+            <option value="5hours">Every 5 Hours (Max Frequency)</option>
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+          </select>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <label style="font-size:11px;font-weight:600;color:#94a3b8;margin:0;">Max Answers per Day</label>
+            <input type="number" id="quoraMaxPerDay" min="1" max="3" value="3" style="width:60px;padding:6px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;text-align:center;">
+          </div>
+          <div style="font-size:10px;color:var(--muted);margin-top:4px;">Limit: Up to 3 answers per day with auto image generation.</div>
+        </div>
+
+        <!-- Plan pricing / purchase notice -->
+        <div id="quoraPlanNotice" style="margin-top:12px;margin-bottom:12px;padding:8px 10px;border-radius:6px;font-size:11px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.2);color:#fbbf24;display:flex;align-items:center;gap:6px;">
+          <span>ℹ️</span>
+          <span>Checking Quora Plan status...</span>
+        </div>
+
+        <button id="btnStartQuora" class="btn btn-primary" style="width:100%;padding:10px;font-size:12px;font-weight:600;border-radius:6px;background:linear-gradient(135deg,#7c3aed,#6d28d9);border:none;">
+          Start Quora Automation
+        </button>
+
+        <!-- Automation Status -->
+        <div id="quoraStatus" style="margin-top:10px;padding:8px 12px;border-radius:6px;font-size:11px;display:none;background:rgba(124,58,237,0.1);border:1px solid rgba(124,58,237,0.2);color:#a78bfa;">
+          Initializing...
+        </div>
+      </div>
+    </div>
+
+    <!-- Quora Backlink Log History -->
+    <div class="card" style="margin-top:14px;">
+      <div class="card-header" style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="margin:0;">Backlink History Logs</h3>
+        <button id="btnRefreshQuoraLogs" class="btn btn-xs btn-ghost" style="font-size:10px;">Refresh ↺</button>
+      </div>
+      <div class="card-body" style="padding: 0;">
+        <div class="table-wrap" style="max-height:180px;overflow-y:auto;border-radius:0 0 8px 8px;">
+          <table class="data-table" style="width:100%;font-size:11px;">
+            <thead>
+              <tr>
+                <th style="padding:6px 10px;">Question</th>
+                <th style="padding:6px 10px;">Status</th>
+                <th style="padding:6px 10px;">Link</th>
+              </tr>
+            </thead>
+            <tbody id="quoraLogsBody">
+              <tr>
+                <td colspan="3" style="text-align:center;padding:12px;color:#64748b;">No history logs found</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ════════════ Tab: MEDIUM ════════════ -->
+  <div class="tab-pane" id="tab-medium">
+    <div class="card">
+      <div class="card-body">
+        <h3>Medium Story Automation</h3>
+        <p style="font-size:11px;color:#94a3b8;line-height:1.5;margin-bottom:14px;">
+          Automatically publish high-quality articles on Medium.com to generate organic search authority and high-power backlinks. NexBotix will generate optimized story titles, full body content naturally referencing your link, and corresponding visual illustrations.
+        </p>
+
+        <!-- Backlink input -->
+        <div class="form-group" style="margin-bottom:12px;">
+          <label style="font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:6px;display:block;">Target Backlink URL</label>
+          <input type="text" id="mediumBacklinkUrl" placeholder="e.g. https://nexbotix.online" style="width:100%;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;">
+          <div style="margin-top:6px;display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" id="mediumAutoTargetBlog" style="cursor:pointer; width:14px; height:14px;">
+            <label for="mediumAutoTargetBlog" style="font-size:11px;font-weight:600;color:#cbd5e1;cursor:pointer;margin:0;user-select:none;">Auto-target latest generated blog post</label>
+          </div>
+        </div>
+
+        <!-- Custom Topic input -->
+        <div class="form-group" style="margin-bottom:12px;">
+          <label style="font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:6px;display:block;">Story Niche / Topic Idea (Optional)</label>
+          <input type="text" id="mediumTopic" placeholder="e.g. SaaS automation, email strategies" style="width:100%;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;">
+        </div>
+
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:12px;">
+          <input type="checkbox" id="mediumAutoGenerateImage" style="cursor:pointer; width:14px; height:14px;">
+          <label for="mediumAutoGenerateImage" style="font-size:11px;font-weight:600;color:#94a3b8;cursor:pointer;margin:0;user-select:none;">Auto-generate AI Image from Server</label>
+        </div>
+
+        <!-- Local custom image upload -->
+        <div class="form-group" id="grpMediumLocalImage" style="margin-bottom:14px;">
+          <label style="font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:6px;display:block;">Or Upload Custom Illustration</label>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input type="file" id="mediumImage" accept="image/*" style="display:none;">
+            <button id="btnMediumUpload" class="btn btn-sm btn-ghost" style="border:1px dashed #475569;font-size:11px;">Select Image File</button>
+            <span id="mediumImageName" style="font-size:11px;color:#64748b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">No file selected</span>
+          </div>
+        </div>
+
+        <!-- Schedule Options -->
+        <div class="form-group" style="margin-bottom:12px;">
+          <label style="font-size:11px;font-weight:600;color:#94a3b8;margin-bottom:6px;display:block;">Automation Schedule</label>
+          <select id="mediumSchedule" style="width:100%;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;margin-bottom:10px;">
+            <option value="manual">Manual (Post Now)</option>
+            <option value="5hours">Every 5 Hours (Max 3/day)</option>
+            <option value="daily">Daily (1 post per day)</option>
+            <option value="weekly">Weekly (1 post per week)</option>
+          </select>
+        </div>
+
+        <!-- Max posts per day -->
+        <div class="form-group" id="grpMediumMaxPerDay" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;">
+          <label style="font-size:11px;font-weight:600;color:#94a3b8;margin:0;">Max stories published per day</label>
+          <input type="number" id="mediumMaxPerDay" min="1" max="3" value="3" style="width:60px;padding:6px;background:#1e293b;border:1px solid #334155;border-radius:6px;color:#fff;font-size:12px;text-align:center;">
+        </div>
+
+        <!-- Upgrade / Subscription Status -->
+        <div id="mediumPlanNotice" style="margin-top:12px;margin-bottom:12px;padding:8px 10px;border-radius:6px;font-size:11px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.2);color:#fbbf24;display:flex;align-items:center;gap:6px;">
+          <span style="font-size:14px;">⚠️</span>
+          <span>Checking Medium Plan status...</span>
+        </div>
+
+        <!-- Trigger Button -->
+        <button id="btnStartMedium" class="btn btn-primary" style="width:100%;padding:10px;font-size:12px;font-weight:600;border-radius:6px;background:linear-gradient(135deg,#059669,#10b981);border:none;">
+          Start Medium Automation
+        </button>
+
+        <!-- Automation Status -->
+        <div id="mediumStatus" style="margin-top:10px;padding:8px 12px;border-radius:6px;font-size:11px;display:none;background:rgba(16,185,129,0.1);border:1px solid rgba(16,185,129,0.2);color:#34d399;">
+          Initializing...
+        </div>
+      </div>
+    </div>
+
+    <!-- Medium Backlink Log History -->
+    <div class="card" style="margin-top:14px;">
+      <div class="card-header" style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="margin:0;">Backlink History Logs</h3>
+        <button id="btnRefreshMediumLogs" class="btn btn-xs btn-ghost" style="font-size:10px;">Refresh ↺</button>
+      </div>
+      <div class="card-body" style="padding: 0;">
+        <div class="table-wrap" style="max-height:180px;overflow-y:auto;border-radius:0 0 8px 8px;">
+          <table class="data-table" style="width:100%;font-size:11px;">
+            <thead>
+              <tr>
+                <th style="padding:6px 10px;">Title</th>
+                <th style="padding:6px 10px;">Status</th>
+                <th style="padding:6px 10px;">Link</th>
+              </tr>
+            </thead>
+            <tbody id="mediumLogsBody">
+              <tr>
+                <td colspan="3" style="text-align:center;padding:12px;color:#64748b;">No history logs found</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- ════════════ Tab: NEXTBOTIX ════════════ -->

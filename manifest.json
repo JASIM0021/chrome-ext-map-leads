@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "incognito": "spanning",
   "name": "NexbotX Leads Generator",
   "version": "2.0.0",
   "description": "Automatically explore Bing Maps & Google Maps, extract business leads with live progress, and export to CSV/Excel.",
@@ -65,6 +66,34 @@
         "https://www.linkedin.com/in/*"
       ],
       "js": ["content-linkedin.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.trustpilot.com/search*",
+        "https://www.trustpilot.com/search?*",
+        "https://*.trustpilot.com/search*"
+      ],
+      "js": ["content-trustpilot.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.quora.com/*",
+        "https://www.quora.com/*"
+      ],
+      "js": ["content-quora.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://*.medium.com/*",
+        "https://medium.com/*"
+      ],
+      "js": ["content-medium.js"],
       "run_at": "document_idle",
       "all_frames": false
     }

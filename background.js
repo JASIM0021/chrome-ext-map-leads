@@ -63,6 +63,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'keepalive') {
     console.log('[BG] keepalive tick');
+    return;
+  }
+  if (alarm.name === 'quora_alarm') {
+    triggerScheduledQuora();
+  }
+  if (alarm.name === 'medium_alarm') {
+    triggerScheduledMedium();
   }
 });
 
@@ -93,7 +100,7 @@ async function getScrapingWindow() {
   }
 
   scrapingWindowPromise = (async () => {
-    const data = await chrome.storage.local.get(['scrapingWindowId']);
+    const data = await chrome.storage.local.get(['scrapingWindowId', 'enrichIncognito']);
     let winId = data.scrapingWindowId || null;
     if (winId !== null) {
       try {
@@ -103,12 +110,26 @@ async function getScrapingWindow() {
         winId = null;
       }
     }
-    const win = await chrome.windows.create({
-      type: 'normal',
-      focused: true
-    });
-    await chrome.storage.local.set({ scrapingWindowId: win.id });
-    return win.id;
+    const wantIncognito = (data.enrichIncognito === true);
+    try {
+      const win = await chrome.windows.create({
+        type: 'normal',
+        focused: true,
+        incognito: wantIncognito
+      });
+      await chrome.storage.local.set({ scrapingWindowId: win.id });
+      return win.id;
+    } catch (err) {
+      console.warn('[BG] Failed to create scraping window with incognito:', wantIncognito, err);
+      // Fallback to normal window
+      const win = await chrome.windows.create({
+        type: 'normal',
+        focused: true,
+        incognito: false
+      });
+      await chrome.storage.local.set({ scrapingWindowId: win.id });
+      return win.id;
+    }
   })();
 
   return scrapingWindowPromise;
@@ -126,7 +147,7 @@ async function getEnrichmentWindow() {
   }
 
   enrichmentWindowPromise = (async () => {
-    const data = await chrome.storage.local.get(['enrichmentWindowId']);
+    const data = await chrome.storage.local.get(['enrichmentWindowId', 'enrichIncognito']);
     let winId = data.enrichmentWindowId || null;
     if (winId !== null) {
       try {
@@ -136,12 +157,26 @@ async function getEnrichmentWindow() {
         winId = null;
       }
     }
-    const win = await chrome.windows.create({
-      type: 'normal',
-      focused: false
-    });
-    await chrome.storage.local.set({ enrichmentWindowId: win.id });
-    return win.id;
+    const wantIncognito = (data.enrichIncognito === true);
+    try {
+      const win = await chrome.windows.create({
+        type: 'normal',
+        focused: false,
+        incognito: wantIncognito
+      });
+      await chrome.storage.local.set({ enrichmentWindowId: win.id });
+      return win.id;
+    } catch (err) {
+      console.warn('[BG] Failed to create enrichment window with incognito:', wantIncognito, err);
+      // Fallback to normal window
+      const win = await chrome.windows.create({
+        type: 'normal',
+        focused: false,
+        incognito: false
+      });
+      await chrome.storage.local.set({ enrichmentWindowId: win.id });
+      return win.id;
+    }
   })();
 
   return enrichmentWindowPromise;
@@ -300,6 +335,369 @@ async function handleMessageAsync(msg, sender, sendResponse) {
       return;
     }
 
+    if (msg.action === 'generateAnswer') {
+      const { question, backlinkUrl } = msg;
+      (async () => {
+        try {
+          const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+          const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+          const apiKey = storage.nb_api_key;
+          
+          if (!apiKey) {
+            sendResponse({ ok: false, error: 'NexBotix API Key is missing. Set it in the extension settings.' });
+            return;
+          }
+          
+          const res = await fetch(`${serverUrl}/api/v1/quora/generate-answer`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-API-Key': apiKey
+            },
+            body: JSON.stringify({ question, backlinkUrl })
+          });
+          
+          const json = await res.json();
+          if (json && json.success) {
+            sendResponse({ ok: true, data: json.data });
+          } else {
+            sendResponse({ ok: false, error: json.error || 'Failed to generate answer via NexBotix AI' });
+          }
+        } catch (e) {
+          sendResponse({ ok: false, error: 'Connection error: ' + e.message });
+        }
+      })();
+      return true; // Keep message channel open for async response
+    }
+
+    if (msg.action === 'startQuora') {
+      (async () => {
+        let backlinkUrl = msg.backlinkUrl;
+        const autoGenImage = msg.autoGenImage;
+        const image = msg.image;
+
+        const storageData = await chrome.storage.local.get(['quora_auto_target_blog']);
+        if (storageData.quora_auto_target_blog) {
+          const fetchedUrl = await getLatestBlogUrl();
+          if (fetchedUrl) {
+            backlinkUrl = fetchedUrl;
+          } else {
+            sendResponse({ ok: false, error: 'Failed to fetch the latest SEO blog URL. Make sure SEO Blog is generated and API Key is valid.' });
+            return;
+          }
+        }
+
+        if (!backlinkUrl) {
+          sendResponse({ ok: false, error: 'Please provide a Target Backlink URL.' });
+          return;
+        }
+
+        chrome.windows.create({
+          url: 'https://www.quora.com/answer',
+          focused: true,
+          type: 'normal',
+          width: 1024,
+          height: 768
+        }, (windowObj) => {
+          const tab = windowObj.tabs ? windowObj.tabs[0] : null;
+          if (!tab) {
+            console.error('[BG] No tabs returned from chrome.windows.create');
+            sendResponse({ ok: false, error: 'Failed to launch Quora window.' });
+            return;
+          }
+          const tabId = tab.id;
+          const windowId = windowObj.id;
+          
+          chrome.tabs.onUpdated.addListener(function listener(updatedTabId, info) {
+            if (updatedTabId === tabId && info.status === 'complete') {
+              chrome.tabs.onUpdated.removeListener(listener);
+              
+              // Allow script to load fully
+              setTimeout(() => {
+                chrome.tabs.sendMessage(tabId, { action: 'startQuora', backlinkUrl, image, autoGenImage }, async (response) => {
+                let status = 'failed';
+                let errorMsg = '';
+                let postUrl = '';
+                let question = '';
+                let answer = '';
+                
+                if (chrome.runtime.lastError) {
+                  errorMsg = chrome.runtime.lastError.message;
+                } else if (response && response.ok) {
+                  status = 'success';
+                  postUrl = response.postUrl;
+                  question = response.question;
+                  answer = response.answer;
+                  
+                  // Increment daily limit counter
+                  try {
+                    const today = new Date().toDateString();
+                    const countData = await chrome.storage.local.get(['quora_today_count', 'quora_last_run_date']);
+                    let tc = countData.quora_today_count || 0;
+                    if (countData.quora_last_run_date !== today) {
+                      tc = 0;
+                    }
+                    await chrome.storage.local.set({ quora_today_count: tc + 1, quora_last_run_date: today });
+                  } catch (e) {
+                    console.error('[BG] Failed to increment Quora count:', e);
+                  }
+
+                  // Auto-close the window on success after a brief delay
+                  setTimeout(() => {
+                    chrome.windows.remove(windowId, () => {
+                      if (chrome.runtime.lastError) {
+                        console.log('[BG] Window already closed or failed to close');
+                      }
+                    });
+                  }, 3000);
+                } else {
+                  errorMsg = response ? response.error : 'Unknown content script automation error';
+                  if (response) {
+                    question = response.question || '';
+                    answer = response.answer || '';
+                  }
+                  // Close the window on failure after 10 seconds for user inspection
+                  setTimeout(() => {
+                    chrome.windows.remove(windowId, () => {
+                      if (chrome.runtime.lastError) {
+                        console.log('[BG] Window failed to close on error');
+                      }
+                    });
+                  }, 10000);
+                }
+                
+                try {
+                  const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+                  const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+                  const apiKey = storage.nb_api_key;
+                  
+                  if (apiKey) {
+                    await fetch(`${serverUrl}/api/v1/quora/logs`, {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        'X-API-Key': apiKey
+                      },
+                      body: JSON.stringify({
+                        question: question || 'Suggested Question Answered',
+                        answer: answer || '',
+                        imageUrl: image || (response && response.hasGeneratedImage) ? '[Image Embedded]' : '',
+                        postUrl,
+                        status,
+                        errorMsg
+                      })
+                    });
+                  }
+                } catch (e) {
+                  console.error('[BG] Failed to log Quora action to backend:', e);
+                }
+                
+                // Notify popup
+                sendResponse({ ok: status === 'success', error: errorMsg, postUrl });
+              });
+            }, 2000);
+          }
+        });
+      });
+      })();
+      return true; // Keep message channel open
+    }
+
+    if (msg.action === 'updateQuoraSchedule') {
+      const { schedule } = msg;
+      chrome.alarms.clear('quora_alarm');
+      if (schedule === '5hours') {
+        chrome.alarms.create('quora_alarm', { periodInMinutes: 300 });
+      } else if (schedule === 'daily') {
+        chrome.alarms.create('quora_alarm', { periodInMinutes: 1440 });
+      } else if (schedule === 'weekly') {
+        chrome.alarms.create('quora_alarm', { periodInMinutes: 10080 });
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'updateMediumSchedule') {
+      const { schedule } = msg;
+      chrome.alarms.clear('medium_alarm');
+      if (schedule === '5hours') {
+        chrome.alarms.create('medium_alarm', { periodInMinutes: 300 });
+      } else if (schedule === 'daily') {
+        chrome.alarms.create('medium_alarm', { periodInMinutes: 1440 });
+      } else if (schedule === 'weekly') {
+        chrome.alarms.create('medium_alarm', { periodInMinutes: 10080 });
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.action === 'generateMediumPost') {
+      const { backlinkUrl } = msg;
+      (async () => {
+        try {
+          const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key', 'medium_topic']);
+          const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+          const apiKey = storage.nb_api_key;
+          const topic = storage.medium_topic || '';
+          
+          if (!apiKey) {
+            sendResponse({ ok: false, error: 'NexBotix API Key is missing. Set it in the extension settings.' });
+            return;
+          }
+          
+          const res = await fetch(`${serverUrl}/api/v1/medium/generate-post`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-API-Key': apiKey
+            },
+            body: JSON.stringify({ backlinkUrl, topic })
+          });
+          
+          const json = await res.json();
+          if (json && json.success) {
+            sendResponse({ ok: true, data: json.data });
+          } else {
+            sendResponse({ ok: false, error: json.error || 'Failed to generate Medium post via NexBotix AI' });
+          }
+        } catch (e) {
+          sendResponse({ ok: false, error: 'Connection error: ' + e.message });
+        }
+      })();
+      return true; // Keep message channel open for async response
+    }
+
+    if (msg.action === 'startMedium') {
+      (async () => {
+        let backlinkUrl = msg.backlinkUrl;
+        const autoGenImage = msg.autoGenImage;
+        const image = msg.image;
+
+        const storageData = await chrome.storage.local.get(['medium_auto_target_blog']);
+        if (storageData.medium_auto_target_blog) {
+          const fetchedUrl = await getLatestBlogUrl();
+          if (fetchedUrl) {
+            backlinkUrl = fetchedUrl;
+          } else {
+            sendResponse({ ok: false, error: 'Failed to fetch the latest SEO blog URL. Make sure SEO Blog is generated and API Key is valid.' });
+            return;
+          }
+        }
+
+        if (!backlinkUrl) {
+          sendResponse({ ok: false, error: 'Please provide a Target Backlink URL.' });
+          return;
+        }
+
+        chrome.windows.create({
+          url: 'https://medium.com/new-story',
+          focused: true,
+          type: 'normal',
+          width: 1024,
+          height: 768
+        }, (windowObj) => {
+          const tab = windowObj.tabs ? windowObj.tabs[0] : null;
+          if (!tab) {
+            console.error('[BG] No tabs returned from chrome.windows.create');
+            sendResponse({ ok: false, error: 'Failed to launch Medium window.' });
+            return;
+          }
+          const tabId = tab.id;
+          const windowId = windowObj.id;
+          
+          chrome.tabs.onUpdated.addListener(function listener(updatedTabId, info) {
+            if (updatedTabId === tabId && info.status === 'complete') {
+              chrome.tabs.onUpdated.removeListener(listener);
+              
+              setTimeout(() => {
+                chrome.tabs.sendMessage(tabId, { action: 'startMedium', backlinkUrl, image, autoGenImage }, async (response) => {
+                  let status = 'failed';
+                  let errorMsg = '';
+                  let postUrl = '';
+                  let title = '';
+                  let story = '';
+                  
+                  if (chrome.runtime.lastError) {
+                    errorMsg = chrome.runtime.lastError.message;
+                  } else if (response && response.ok) {
+                    status = 'success';
+                    postUrl = response.postUrl;
+                    title = response.title;
+                    story = response.story;
+                    
+                    // Increment daily limit counter
+                    try {
+                      const today = new Date().toDateString();
+                      const countData = await chrome.storage.local.get(['medium_today_count', 'medium_last_run_date']);
+                      let tc = countData.medium_today_count || 0;
+                      if (countData.medium_last_run_date !== today) {
+                        tc = 0;
+                      }
+                      await chrome.storage.local.set({ medium_today_count: tc + 1, medium_last_run_date: today });
+                    } catch (e) {
+                      console.error('[BG] Failed to increment Medium count:', e);
+                    }
+
+                    // Close the window on success after 3 seconds
+                    setTimeout(() => {
+                      chrome.windows.remove(windowId, () => {
+                        if (chrome.runtime.lastError) {
+                          console.log('[BG] Window already closed or failed to close');
+                        }
+                      });
+                    }, 3000);
+                  } else {
+                    errorMsg = response ? response.error : 'Unknown content script automation error';
+                    if (response) {
+                      title = response.title || '';
+                      story = response.story || '';
+                    }
+                    // Close the window on failure after 10 seconds
+                    setTimeout(() => {
+                      chrome.windows.remove(windowId, () => {
+                        if (chrome.runtime.lastError) {
+                          console.log('[BG] Window failed to close on error');
+                        }
+                      });
+                    }, 10000);
+                  }
+                  
+                  try {
+                    const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+                    const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+                    const apiKey = storage.nb_api_key;
+                    
+                    if (apiKey) {
+                      await fetch(`${serverUrl}/api/v1/medium/logs`, {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          'X-API-Key': apiKey
+                        },
+                        body: JSON.stringify({
+                          title: title || 'Medium Story Published',
+                          story: story || '',
+                          imageUrl: image ? '[Image Embedded]' : '',
+                          postUrl,
+                          status,
+                          errorMsg
+                        })
+                      });
+                    }
+                  } catch (e) {
+                    console.error('[BG] Failed to log Medium action to backend:', e);
+                  }
+                  
+                  sendResponse({ ok: status === 'success', error: errorMsg, postUrl });
+                });
+              }, 2000);
+            }
+          });
+        });
+      })();
+      return true; // Keep message channel open
+    }
+
     if (msg.action === 'stop') {
       Object.keys(sessions).forEach(id => {
         stopSession(id);
@@ -351,7 +749,7 @@ async function handleMessageAsync(msg, sender, sendResponse) {
       enrichRunning = true;
       startKeepalive();
       openProgressWindow().catch(() => {});
-      runEnrichment(msg.targetKey || 'leads', msg.threads || 3).catch(e => console.error('[BG] enrich error:', e));
+      runEnrichment(msg.targetKey || 'leads', msg.threads || 3, msg.targetIds).catch(e => console.error('[BG] enrich error:', e));
       sendResponse({ ok: true });
       return;
     }
@@ -419,6 +817,21 @@ async function handleMessageAsync(msg, sender, sendResponse) {
     }
     if (msg.action === 'liNotLoggedIn') {
       chrome.storage.local.set({ liStatus: { status: 'error_login' } });
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'startTrustpilotMain') {
+      startTrustpilotScraper(msg.url, msg.limit, msg.options).catch(console.error);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'stopTrustpilotMain') {
+      stopTrustpilotScraper();
+      sendResponse({ ok: true });
+      return;
+    }
+    if (msg.action === 'tpProgress') {
+      handleTpProgress(msg).catch(console.error);
       sendResponse({ ok: true });
       return;
     }
@@ -775,10 +1188,17 @@ function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 // ENRICHMENT ENGINE — fills missing email/phone from websites & search dorking
 // ═══════════════════════════════════════════════════════════════════════════════
 
-async function runEnrichment(storageKey = 'leads', concurrency = 3) {
+async function runEnrichment(storageKey = 'leads', concurrency = 3, targetIds = null) {
   const data = await chrome.storage.local.get([storageKey]);
   let leads = data[storageKey] || [];
-  const toEnrich = leads.filter(l => !l.email || !l.phone);
+  
+  let targeted = leads;
+  if (targetIds && targetIds.length > 0) {
+    const idSet = new Set(targetIds.map(String));
+    targeted = leads.filter(l => idSet.has(String(l.id)));
+  }
+
+  const toEnrich = targeted.filter(l => !l.email || !l.phone);
   if (!toEnrich.length) {
     setEnrichStatus(0, 0, 'Nothing to enrich — all leads have email & phone.');
     return;
@@ -1289,5 +1709,404 @@ async function fetchLiContactInfo(profileUrl) {
   } catch (e) {
     console.error('fetchLiContactInfo error:', e);
     return {};
+  }
+}
+
+// ─── Trustpilot Scraper Runner ────────────────────────────────────────────────
+let tpRunning = false;
+let tpTabId   = null;
+
+async function startTrustpilotScraper(url, limit, options) {
+  tpRunning = true;
+  startKeepalive();
+  openProgressWindow().catch(() => {});
+
+  await chrome.storage.local.set({ 
+    tpStatus: { status: 'running', collected: 0, newLeads: 0, message: 'Opening Trustpilot…' } 
+  });
+
+  const tab = await chrome.tabs.create({ url, active: true });
+  tpTabId = tab.id;
+
+  setTimeout(() => {
+    chrome.tabs.sendMessage(tpTabId, { action: 'startTrustpilot', limit, options }, (resp) => {
+      if (chrome.runtime.lastError || !resp) {
+        chrome.scripting.executeScript({
+          target: { tabId: tpTabId },
+          files: ['content-trustpilot.js']
+        }).then(() => {
+          chrome.tabs.sendMessage(tpTabId, { action: 'startTrustpilot', limit, options });
+        }).catch(err => {
+          chrome.storage.local.set({ tpStatus: { status: 'error', message: err.message } });
+        });
+      }
+    });
+  }, 3000);
+}
+
+function stopTrustpilotScraper() {
+  tpRunning = false;
+  stopKeepalive();
+  if (tpTabId) {
+    chrome.tabs.sendMessage(tpTabId, { action: 'stopTrustpilot' }).catch(()=>{});
+  }
+  chrome.storage.local.set({ tpStatus: { status: 'stopped', message: 'Stopped by user' } });
+}
+
+async function handleTpProgress(msg) {
+  const { collected, newLeads, status, message } = msg;
+  
+  if (newLeads && newLeads.length > 0) {
+    const data = await chrome.storage.local.get(['leads']);
+    const existing = data.leads || [];
+    
+    const existingKeys = new Set(
+      existing.map(l =>
+        (l.name || '').toLowerCase().trim() + '|' + (l.website || l.trustpilotUrl || l.address || '').toLowerCase().trim()
+      )
+    );
+    
+    const toAdd = newLeads.map(l => ({
+      id: 'tp_' + Date.now() + '_' + Math.floor(Math.random() * 100000),
+      name: l.name || '',
+      website: l.website || '',
+      trustpilotUrl: l.trustpilotUrl || '',
+      rating: String(l.rating || '0.0'),
+      reviews: String(l.reviews || '0'),
+      category: l.category || '',
+      address: l.address || '',
+      email: l.email || '',
+      phone: l.phone || '',
+      keyword: l.keyword || '',
+      platform: 'trustpilot',
+      source: 'trustpilot',
+      scrapedAt: new Date().toISOString()
+    })).filter(l => {
+      const key = (l.name || '').toLowerCase().trim() + '|' + (l.website || l.trustpilotUrl || l.address || '').toLowerCase().trim();
+      if (!key || key === '|' || existingKeys.has(key)) return false;
+      existingKeys.add(key);
+      return true;
+    });
+
+    if (toAdd.length > 0) {
+      await chrome.storage.local.set({ leads: [...existing, ...toAdd] });
+    }
+  }
+
+  await chrome.storage.local.set({ 
+    tpStatus: { status, collected, message } 
+  });
+
+  if (status === 'stopped' || status === 'done' || status === 'error') {
+    tpRunning = false;
+    stopKeepalive();
+  }
+}
+
+async function triggerScheduledQuora() {
+  try {
+    const data = await chrome.storage.local.get([
+      'quora_backlink_url',
+      'quora_auto_target_blog',
+      'quora_image_base64',
+      'quora_auto_generate_image',
+      'quora_max_per_day',
+      'quora_today_count',
+      'quora_last_run_date'
+    ]);
+
+    let backlinkUrl = data.quora_backlink_url;
+    if (data.quora_auto_target_blog) {
+      const fetchedUrl = await getLatestBlogUrl();
+      if (fetchedUrl) {
+        backlinkUrl = fetchedUrl;
+      } else {
+        console.log('[BG Scheduled Quora] Failed to fetch latest blog post URL. Skipping.');
+        return;
+      }
+    }
+
+    if (!backlinkUrl) {
+      console.log('[BG Scheduled Quora] No backlink URL saved and auto-targeting failed. Skipping.');
+      return;
+    }
+
+    const today = new Date().toDateString();
+    let todayCount = data.quora_today_count || 0;
+    if (data.quora_last_run_date !== today) {
+      todayCount = 0;
+      await chrome.storage.local.set({ quora_today_count: 0, quora_last_run_date: today });
+    }
+
+    const maxPerDay = parseInt(data.quora_max_per_day || 3, 10);
+    if (todayCount >= maxPerDay) {
+      console.log(`[BG Scheduled Quora] Daily limit reached (${todayCount}/${maxPerDay}). Skipping.`);
+      return;
+    }
+
+    console.log('[BG Scheduled Quora] Launching scheduled automation...');
+
+    const image = data.quora_image_base64 || '';
+    const autoGenImage = !!data.quora_auto_generate_image;
+
+    chrome.windows.create({
+      url: 'https://www.quora.com/answer',
+      focused: true,
+      type: 'normal',
+      width: 1024,
+      height: 768
+    }, (windowObj) => {
+      const tab = windowObj.tabs ? windowObj.tabs[0] : null;
+      if (!tab) return;
+      const tabId = tab.id;
+      const windowId = windowObj.id;
+
+      chrome.tabs.onUpdated.addListener(function listener(updatedTabId, info) {
+        if (updatedTabId === tabId && info.status === 'complete') {
+          chrome.tabs.onUpdated.removeListener(listener);
+
+          setTimeout(() => {
+            chrome.tabs.sendMessage(tabId, { action: 'startQuora', backlinkUrl, image, autoGenImage }, async (response) => {
+              let status = 'failed';
+              let errorMsg = '';
+              let postUrl = '';
+              let question = '';
+              let answer = '';
+
+              if (chrome.runtime.lastError) {
+                errorMsg = chrome.runtime.lastError.message;
+              } else if (response && response.ok) {
+                status = 'success';
+                postUrl = response.postUrl;
+                question = response.question;
+                answer = response.answer;
+
+                const newCount = todayCount + 1;
+                await chrome.storage.local.set({ quora_today_count: newCount, quora_last_run_date: today });
+
+                setTimeout(() => {
+                  chrome.windows.remove(windowId, () => {});
+                }, 3000);
+              } else {
+                errorMsg = response ? response.error : 'Unknown content script automation error';
+                if (response) {
+                  question = response.question || '';
+                  answer = response.answer || '';
+                }
+                setTimeout(() => {
+                  chrome.windows.remove(windowId, () => {});
+                }, 10000);
+              }
+
+              try {
+                const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+                const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+                const apiKey = storage.nb_api_key;
+                if (apiKey) {
+                  await fetch(`${serverUrl}/api/v1/quora/logs`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+                    body: JSON.stringify({
+                      question: question || 'Scheduled Question Answered',
+                      answer: answer || '',
+                      imageUrl: image || (response && response.hasGeneratedImage) ? '[Image Embedded]' : '',
+                      postUrl,
+                      status,
+                      errorMsg
+                    })
+                  });
+                }
+              } catch (e) {
+                console.error('[BG] Failed to log scheduled Quora action to backend:', e);
+              }
+            });
+          }, 3000);
+        }
+      });
+    });
+  } catch (e) {
+    console.error('[BG Scheduled Quora] Error during scheduled job:', e);
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.get(['quora_schedule'], (data) => {
+    if (data.quora_schedule && data.quora_schedule !== 'manual') {
+      chrome.alarms.clear('quora_alarm');
+      if (data.quora_schedule === '5hours') {
+        chrome.alarms.create('quora_alarm', { periodInMinutes: 300 });
+      } else if (data.quora_schedule === 'daily') {
+        chrome.alarms.create('quora_alarm', { periodInMinutes: 1440 });
+      } else if (data.quora_schedule === 'weekly') {
+        chrome.alarms.create('quora_alarm', { periodInMinutes: 10080 });
+      }
+    }
+  });
+
+  chrome.storage.local.get(['medium_schedule'], (data) => {
+    if (data.medium_schedule && data.medium_schedule !== 'manual') {
+      chrome.alarms.clear('medium_alarm');
+      if (data.medium_schedule === '5hours') {
+        chrome.alarms.create('medium_alarm', { periodInMinutes: 300 });
+      } else if (data.medium_schedule === 'daily') {
+        chrome.alarms.create('medium_alarm', { periodInMinutes: 1440 });
+      } else if (data.medium_schedule === 'weekly') {
+        chrome.alarms.create('medium_alarm', { periodInMinutes: 10080 });
+      }
+    }
+  });
+});
+
+async function getLatestBlogUrl() {
+  try {
+    const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+    const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+    const apiKey = storage.nb_api_key;
+    if (!apiKey) {
+      throw new Error('API key not set');
+    }
+    const res = await fetch(`${serverUrl}/api/v1/quora/latest-blog-post`, {
+      method: 'GET',
+      headers: {
+        'X-API-Key': apiKey
+      }
+    });
+    if (!res.ok) {
+      throw new Error(`Server returned status ${res.status}`);
+    }
+    const json = await res.json();
+    if (json.success && json.data && json.data.url) {
+      return json.data.url;
+    }
+    throw new Error('No URL in response');
+  } catch (e) {
+    console.error('[BG] Failed to get latest blog post URL:', e);
+    return null;
+  }
+}
+
+async function triggerScheduledMedium() {
+  try {
+    const data = await chrome.storage.local.get([
+      'medium_backlink_url',
+      'medium_auto_target_blog',
+      'medium_image_base64',
+      'medium_auto_generate_image',
+      'medium_max_per_day',
+      'medium_today_count',
+      'medium_last_run_date'
+    ]);
+
+    let backlinkUrl = data.medium_backlink_url;
+    if (data.medium_auto_target_blog) {
+      const fetchedUrl = await getLatestBlogUrl();
+      if (fetchedUrl) {
+        backlinkUrl = fetchedUrl;
+      } else {
+        console.log('[BG Scheduled Medium] Failed to fetch latest blog post URL. Skipping.');
+        return;
+      }
+    }
+
+    if (!backlinkUrl) {
+      console.log('[BG Scheduled Medium] No backlink URL saved and auto-targeting failed. Skipping.');
+      return;
+    }
+
+    const today = new Date().toDateString();
+    let todayCount = data.medium_today_count || 0;
+    if (data.medium_last_run_date !== today) {
+      todayCount = 0;
+      await chrome.storage.local.set({ medium_today_count: 0, medium_last_run_date: today });
+    }
+
+    const maxPerDay = parseInt(data.medium_max_per_day || 3, 10);
+    if (todayCount >= maxPerDay) {
+      console.log(`[BG Scheduled Medium] Daily limit reached (${todayCount}/${maxPerDay}). Skipping.`);
+      return;
+    }
+
+    console.log('[BG Scheduled Medium] Launching scheduled automation...');
+
+    const image = data.medium_image_base64 || '';
+    const autoGenImage = !!data.medium_auto_generate_image;
+
+    chrome.windows.create({
+      url: 'https://medium.com/new-story',
+      focused: true,
+      type: 'normal',
+      width: 1024,
+      height: 768
+    }, (windowObj) => {
+      const tab = windowObj.tabs ? windowObj.tabs[0] : null;
+      if (!tab) return;
+      const tabId = tab.id;
+      const windowId = windowObj.id;
+
+      chrome.tabs.onUpdated.addListener(function listener(updatedTabId, info) {
+        if (updatedTabId === tabId && info.status === 'complete') {
+          chrome.tabs.onUpdated.removeListener(listener);
+
+          setTimeout(() => {
+            chrome.tabs.sendMessage(tabId, { action: 'startMedium', backlinkUrl, image, autoGenImage }, async (response) => {
+              let status = 'failed';
+              let errorMsg = '';
+              let postUrl = '';
+              let title = '';
+              let story = '';
+
+              if (chrome.runtime.lastError) {
+                errorMsg = chrome.runtime.lastError.message;
+              } else if (response && response.ok) {
+                status = 'success';
+                postUrl = response.postUrl;
+                title = response.title;
+                story = response.story;
+
+                const newCount = todayCount + 1;
+                await chrome.storage.local.set({ medium_today_count: newCount, medium_last_run_date: today });
+
+                setTimeout(() => {
+                  chrome.windows.remove(windowId, () => {});
+                }, 3000);
+              } else {
+                errorMsg = response ? response.error : 'Unknown content script automation error';
+                if (response) {
+                  title = response.title || '';
+                  story = response.story || '';
+                }
+                setTimeout(() => {
+                  chrome.windows.remove(windowId, () => {});
+                }, 10000);
+              }
+
+              try {
+                const storage = await chrome.storage.local.get(['nb_server_url', 'nb_api_key']);
+                const serverUrl = storage.nb_server_url || 'https://nexbotix.online';
+                const apiKey = storage.nb_api_key;
+                if (apiKey) {
+                  await fetch(`${serverUrl}/api/v1/medium/logs`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-API-Key': apiKey },
+                    body: JSON.stringify({
+                      title: title || 'Medium Story Published',
+                      story: story || '',
+                      imageUrl: image ? '[Image Embedded]' : '',
+                      postUrl,
+                      status,
+                      errorMsg
+                    })
+                  });
+                }
+              } catch (e) {
+                console.error('[BG] Failed to log scheduled Medium action to backend:', e);
+              }
+            });
+          }, 3000);
+        }
+      });
+    });
+  } catch (e) {
+    console.error('[BG Scheduled Medium] Error during scheduled job:', e);
   }
 }

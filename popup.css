@@ -169,6 +169,14 @@ body {
 .tab-nav {
   display: flex; background: #161b22; border-bottom: 1px solid #21262d;
   padding: 0 14px; gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none; /* Firefox */
+}
+.tab-nav::-webkit-scrollbar {
+  display: none; /* Chrome, Safari, Opera */
 }
 .tab-btn {
   display: flex; align-items: center; gap: 5px;
@@ -176,6 +184,7 @@ body {
   border: none; border-bottom: 2px solid transparent;
   color: #6e7681; font-size: 12px; font-weight: 500;
   cursor: pointer; transition: all .15s; white-space: nowrap;
+  flex-shrink: 0;
 }
 .tab-btn:hover  { color: #c9d1d9; }
 .tab-btn.active { color: #00b4d8; border-bottom-color: #00b4d8; }
