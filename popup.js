@@ -629,7 +629,7 @@ function buildRow(lead, idx) {
   const isChecked = selectedLeadIds.has(String(lead.id)) ? 'checked' : '';
 
   return `<tr>
-    <td class="tc"><input type="checkbox" class="row-ck" data-id="${e(lead.id)}" ${isChecked}></td>
+    <td class="tc"><input type="checkbox" class="row-ck" data-id="${e(lead.id)}" value="${e(lead.id)}" ${isChecked}></td>
     <td class="tn">${idx}</td>
     <td class="tp">${srcBadge}</td>
     <td title="${e(lead.name)}">${e(lead.name)}</td>
@@ -1695,8 +1695,24 @@ async function setupNexBotix() {
 
     const selectedCbs = document.querySelectorAll('input[type="checkbox"]:checked:not(#checkAll):not(#liCheckAll):not(#tpCheckAll)');
     let leadsToSync = [];
+    const selectedVals = new Set();
+
     if (selectedCbs.length > 0) {
-      const selectedVals = new Set(Array.from(selectedCbs).map(cb => String(cb.value || cb.dataset?.id)));
+      selectedCbs.forEach(cb => {
+        const id = cb.dataset?.id || cb.getAttribute('value');
+        if (id && id !== 'on') {
+          selectedVals.add(String(id));
+        } else if (cb.value && cb.value !== 'on') {
+          selectedVals.add(String(cb.value));
+        }
+      });
+    }
+
+    if (typeof selectedLeadIds !== 'undefined' && selectedLeadIds && selectedLeadIds.size > 0) {
+      selectedLeadIds.forEach(id => selectedVals.add(String(id)));
+    }
+
+    if (selectedVals.size > 0) {
       leadsToSync = combinedLeads.filter(l => 
         selectedVals.has(String(l.id)) || 
         selectedVals.has(String(l.trustpilotUrl)) || 
